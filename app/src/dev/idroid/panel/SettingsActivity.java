@@ -51,7 +51,7 @@ public final class SettingsActivity extends Activity {
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
     static final String SITE = "https://idroid.run";
-    static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
+    static final String SOURCE = "https://github.com/Kent-Paw/Xpple";
 
     private static final String EXTRA_PAGE = "page";
     private static final String EXTRA_FOCUS = "focus";
@@ -3241,7 +3241,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         row(g, getString(R.string.about_port), getString(R.string.about_port_credit), null);
         row(g, getString(R.string.about_site), "idroid.run", v -> UpdateCheck.open(this, SITE));
-        row(g, getString(R.string.about_source), "github.com/" + UpdateCheck.REPO, v -> UpdateCheck.open(this, SOURCE));
+        row(g, getString(R.string.about_source), "github.com/Kent-Paw/Xpple", v -> UpdateCheck.open(this, SOURCE));
         row(g, getString(R.string.about_releases), null, v -> UpdateCheck.open(this, SOURCE + "/releases"));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
 
