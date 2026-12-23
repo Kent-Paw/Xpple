@@ -52,6 +52,7 @@ scripts/build-gamepad.sh    # controller feedback      -> build/guest-gamepad
 scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
 scripts/build-installer.sh  # IPA installer, Maps/share/sensors and Mac input agent -> build/guest-installer
 scripts/build-location.sh   # the location daemon       -> build/guest-location
+scripts/build-duo-pose.sh   # iPhone Duo pose helper    -> build/guest-duo-pose
 scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
 ```
 
@@ -66,15 +67,22 @@ To build the APK **with GPU hardware rendering**, fetch and build the GPU stack 
 scripts/gpu-sources.sh      # clones & patches the pinned GPU sources under work/src
 scripts/build-gpu.sh        # builds library, Metal bundle, and gpu-host -> build/gpu/
 scripts/build.sh
+scripts/build-camera.sh
+scripts/build-airplay.sh
 scripts/build-audio.sh
 scripts/build-gamepad.sh
 scripts/build-dns.sh
 scripts/build-installer.sh
+scripts/build-location.sh
+scripts/build-duo-pose.sh
 scripts/build-apk.sh
 ```
 
 > **Signing note:** The project's release signing key is private (`KNOWN-ISSUES.md`). Local
-> builds use your local keystore; if you distribute a modified build, change the app name,
+> builds create `build/debug.keystore` once and reuse it; keep that file to update over an
+> existing debug build. A fresh checkout creates a new key, so `adb install -r` over an app
+> installed from another checkout fails with a signature mismatch — copy the old
+> `build/debug.keystore` first, or uninstall the old app (which removes its app data). If you distribute a modified build, change the app name,
 > package name, and icon as required by [TRADEMARKS.md](../TRADEMARKS.md).
 
 ## Deploying from a computer (`scripts/demo.sh`)

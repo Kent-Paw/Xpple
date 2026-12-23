@@ -7,6 +7,12 @@
 # from a computer.
 set -e
 cd "$(dirname "$0")/.."
+codesign() {
+  for a in "$@"; do
+    case "$a" in -*) ;; *) [ -e "$a" ] && xattr -cr "$a" 2>/dev/null ;; esac
+  done
+  /usr/bin/codesign "$@"
+}
 O=build/guest-installer
 mkdir -p "$O"
 xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -g -Wall -fobjc-arc \

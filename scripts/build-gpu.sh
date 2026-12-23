@@ -240,7 +240,7 @@ build_bundle() {
     # iOS bundles are flat: the plist and the executable side by side.
     sed -e 's/MacOSX/iPhoneOS/' "$SRC/Info.plist" > "$B/Info.plist"
     : > "$B/wire-version-$WIRE"
-    codesign --force --sign - "$B"
+    xattr -cr "$B"; codesign --force --sign - "$B"
     echo "built $B (wire $WIRE)"
     # The watch's: the same objects linked once more and marked as watchOS's. The watchOS SDK
     # has no Metal, IOKit or IOSurface to build against; the watch's firmware has all three
@@ -258,7 +258,7 @@ build_bundle() {
     rm "$W/reims-graphics.ios"
     sed -e 's/MacOSX/WatchOS/' "$SRC/Info.plist" > "$W/Info.plist"
     : > "$W/wire-version-$WIRE"
-    codesign --force --sign - "$W"
+    xattr -cr "$W"; codesign --force --sign - "$W"
     echo "built $W"
     # macOS's: reims-vgpu's own guest bundle build (arm64e + arm64 universal, Contents/MacOS layout).
     local M=$GPU_OUT/bundle-mac

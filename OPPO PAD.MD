@@ -274,3 +274,13 @@
 - 安装：已通过 USB 覆盖安装到 OPPO Find N5（`bd0cabca`）与 OPPO Pad Mini（USB `25aecedb`，型号 OPD2515）；Pad Mini 已确认版本 `0.12.0-91-ga98f015`。
 - APK：`/Users/lianxin/Desktop/iDroidCloud/build/apk/idroid.apk`
 - 作者：老梁&AI
+
+## 十七、2026-12-23 推送 Xpple 到 GitHub 与全新 clone 构建验证
+
+- GitHub：公开仓库 `https://github.com/Kent-Paw/Xpple`，`main` 分支同步 Xpple 代码、README 版权致谢与测试设备列表；关于与更新页的「源代码」「所有版本」改为 `github.com/Kent-Paw/Xpple`。
+- 新克隆验证：在 `test/` 重新 clone 仓库，按 `scripts/gpu-sources.sh` 拉取锁定版本的上游 GPU 源码，并重新构建 ikernel、GPU 库/bundle/gpu-host、Turnip 驱动、guest 组件与 APK。
+- 修复记录：
+  - `scripts/build-gpu.sh` / `scripts/build-installer.sh`：macOS 上 codesign 前清理扩展属性（`xattr -cr`），避免 `resource fork / FinderInfo detritus not allowed`。
+  - `docs/building.md`：补齐 `build-duo-pose.sh` 与完整 guest 构建步骤，并补充本地调试签名 keystore 复用说明。
+- 测试安装：全新构建的 `0.12.0-95-test`（versionCode `1593`）已安装到 OPPO Find N5（`bd0cabca`）与 OPPO Pad Mini（`25aecedb`），保留原应用数据；Find N5 已确认进入 iPadOS 桌面，GPU host 约 60 fps。
+- 作者：老梁&AI
