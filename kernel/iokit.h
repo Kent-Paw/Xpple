@@ -34,6 +34,8 @@ extern bool g_adaptive_phase;
 // DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
 // so SpringBoard shows its own island in place of the notch.
 extern bool g_dynamic_island;
+// Includes the firmware's native island even without --dynamic-island.
+bool has_dynamic_island();
 
 // Per-panel geometry for a foldable's two built-in displays: --cover-display / --inner-display
 // WxH@PPI.  Zero leaves both displays at the single --phone-display geometry.
