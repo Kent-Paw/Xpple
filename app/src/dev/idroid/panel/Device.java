@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.content.Context;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+
+/**
+ * Each device has its own firmware. tools/fwprep/install.go lists the downloadable ones.
+ * The iPhone uses files/ itself. Apple Watch, iPad, Mac, Apple TV and HomeView use
+ * files/watch/, files/pad/, files/mac/, files/tv/ and files/homeview/. The welcome screen or
+ * Settings selects one device at a time and records its model in files/device, absent for the
+ * phone.
+ */
+enum Device {
+    PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
+            "https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/"
+                    + "iPhone14,7_27.2.1_24B156_Restore.ipsw",
+            11435790353L,
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.d27ap.im4p",
+                    "141-08824-252.dmg",
+                    "141-09773-235.dmg.aea",
+                    "141-10327-223.dmg.aea"
+            },
+            // The App cryptex (141-08824-252.dmg) inflates to 16777216 bytes.
+            new long[] {51588L, 8965061L, 2415919104L, 8388608000L},
+            new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            50_000_000_000L, 1170f / 2532f, 1170),
+    /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
+    WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
+            "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
+                    + "Watch7,1_27.2_24S118_Restore.ipsw",
+            5578255034L,
+            new String[] {"Firmware/all_flash/DeviceTree.n207sap.im4p", "141-08453-168.dmg.aea"},
+            new long[] {39628L, 5033164800L},
+            new long[] {11_201_016_522L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
+            24_000_000_000L, 352f / 430f, 352),
+    /**
+     * iPad mini (6th generation), Wi-Fi: the phone's chip (A15) and the phone's build of the
+     * system, as iPadOS. Its firmware is laid out as the phone's is, OS cryptex and all.
+     */
+    PAD("iPad14,1", "iPad mini (6th generation)", "iPad", "iPadOS", "27.2.1", "24B156", "pad",
+            "https://updates.cdn-apple.com/2026FallFCS/3817acb0-03ca-45b0-9e74-e37622c5d7a6/"
+                    + "iPad_Fall_2021_27.2.1_24B156_Restore.ipsw",
+            11076975641L,
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.j310ap.im4p",
+                    "141-08824-252.dmg",
+                    "141-09336-234.dmg.aea",
+                    "141-10472-224.dmg.aea"
+            },
+            // The ZIP stores 40094 bytes for the tree. fwprep checks its 40079 bytes after inflation.
+            // The App cryptex is the phone's image, stored in 8965061 bytes here too.
+            new long[] {40094L, 8965061L, 2415919104L, 8053063680L},
+            new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            50_000_000_000L, 1488f / 2266f, 1488),
+    /**
+     * iPhone Duo (V68AP, A20 Pro / t8160): iOS 27.2.1 (24B91034). Foldable inner (1878x2670@3,
+     * 430 ppi) and outer (1398x2034@3, 460 ppi) displays; OS cryptex, ExclaveOS cryptex and
+     * System volume.
+     */
+    DUO("iPhone19,4", "iPhone Duo", "iPhone Duo", "iOS", "27.2.1", "24B91034", "duo",
+            "https://updates.cdn-apple.com/2026FallFCS/a553d457-a2b6-4b9d-86f9-2f9d67631fd6/"
+                    + "iPhone19,4_27.2.1_24B91034_Restore.ipsw",
+            13445557143L,
+            new String[] {"Firmware/all_flash/DeviceTree.v68ap.im4p", "141-28400-104.dmg.aea",
+                    "141-27521-110.dmg.aea", "141-28898-100.dmg.aea"},
+            // The ZIP stores 74466 bytes for the tree. fwprep checks its 74522 bytes after inflation.
+            new long[] {74466L, 2415919104L, 553648128L, 9529458688L},
+            new long[] {16_000_000_000L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            55_000_000_000L, 1878f / 2670f, 1878),
+    /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS and App cryptexes. */
+    MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.2.1", "26B131", "mac",
+            "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
+                    + "UniversalMac_27.2.1_26B131_Restore.ipsw",
+            25595954706L,
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.j313ap.im4p",
+                    "141-12233-179.dmg",
+                    "141-12293-176.dmg.aea",
+                    "141-12228-174.dmg.aea"
+            },
+            // The tree inflates to 43208 bytes and the App cryptex (141-12233-179.dmg) to 54525952 bytes.
+            new long[] {43125L, 32865328L, 2415919104L, 11274289152L},
+            new long[] {18_000_000_000L, 6_440_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
+            65_000_000_000L, 16f / 9f, 1920),
+    /**
+     * Apple HomeView, the square tabletop touchscreen. It runs tvOS with BreadBoard for its
+     * home. Its IPSW is laid out as the watch's: the shared cache is on the System volume.
+     */
+    HOMEVIEW("HomeAccessory17,1", "Apple HomeView", "HomeView", "HomeView Software", "27.3", "24V669", "homeview",
+            "https://updates.cdn-apple.com/2026FallFCS/3f1c29a3-3ef4-4b35-b4fd-c3db59a4fe11/"
+                    + "HomeAccessory17,1,HomeAccessory17,2_27.3_24V669_Restore.ipsw",
+            8534079936L,
+            new String[] {"Firmware/all_flash/DeviceTree.j490ap.im4p", "141-74088-081.dmg.aea"},
+            new long[] {48783L, 7449083904L},
+            new long[] {13_322_605_482L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
+            29_000_000_000L, 1f, 1088),
+    /**
+     * Apple TV 4K (3rd generation), Wi-Fi. Apple publishes no IPSW of it, only the full OTA
+     * update, which is downloaded whole (ota): fwprep takes the device tree out of it too.
+     */
+    TV("AppleTV14,1", "Apple TV 4K", "Apple TV", "tvOS", "27.3", "24K312", "tv",
+            "https://updates.cdn-apple.com/2026FallFCS/a93d10cd-4d00-446a-9de2-b795e2d4c68e/"
+                    + "com_apple_MobileAsset_SoftwareUpdate/"
+                    + "e5684ea174d0f327dbd3b8ecb297520eb0aa24f6d6d0a79facce1273800e80b3.aea",
+            4966055936L,
+            new String[] {"e5684ea174d0f327dbd3b8ecb297520eb0aa24f6d6d0a79facce1273800e80b3.aea"},
+            new long[] {4966055936L},
+            new long[] {11_990_000_000L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
+            26_000_000_000L, 16f / 9f, 3840);
+
+    /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
+    final String model, name, kind, system, version, build;
+    private final String subdirectory;  // of files/, or null for files/ itself
+    final String ipswUrl;
+    final long ipswSize;
+    /** The IPSW's members the app downloads, the device tree first, with their sizes in the archive. */
+    final String[] members;
+    final long[] sizes;
+    /**
+     * FirmwareInstall's weights in step order (system, cryptex, cache, registry, data).
+     * The cryptex estimate uses the phone's bytes written, excluding dyld symbols and atlas.
+     * Unpacking now includes rebasing. Only the final patches remain in the cache step.
+     */
+    final long[] installWeights;
+    /** Free storage the whole installation needs (Setup.storageNeededWhole). */
+    final long storageNeeded;
+    /** The panel's shape until the first frame says. */
+    final float aspect;
+    /** The panel's width in its own pixels, likewise. */
+    final int panelWidth;
+
+    Device(String model, String name, String kind, String system, String version, String build, String subdirectory, String ipswUrl,
+           long ipswSize, String[] members, long[] sizes, long[] installWeights, long storageNeeded, float aspect, int panelWidth) {
+        this.model = model;
+        this.name = name;
+        this.kind = kind;
+        this.system = system;
+        this.version = version;
+        this.build = build;
+        this.subdirectory = subdirectory;
+        this.ipswUrl = ipswUrl;
+        this.ipswSize = ipswSize;
+        this.members = members;
+        this.sizes = sizes;
+        this.installWeights = installWeights;
+        this.storageNeeded = storageNeeded;
+        this.aspect = aspect;
+        this.panelWidth = panelWidth;
+    }
+
+    /** What is downloaded, in all. */
+    long downloadTotal() {
+        long n = 0;
+        for (long s : sizes) n += s;
+        return n;
+    }
+
+    /**
+     * Whether the device's system is iOS, a phone's or an iPad's: with SpringBoard, the apps
+     * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
+     */
+    boolean ios() {
+        return this == PHONE || this == DUO || this == PAD;
+    }
+
+    /** Whether the device runs tvOS, as an Apple TV and a HomeView do. */
+    boolean tvos() {
+        return this == TV || this == HOMEVIEW;
+    }
+
+    /** Whether Android's Wi-Fi state feeds this guest's Wi-Fi UI (iOS wifid, macOS airportd). */
+    boolean wifiBridge() {
+        return ios() || this == MAC;
+    }
+
+    /** Whether the firmware is an OTA update, the one member being all of it, and not an IPSW. */
+    boolean ota() {
+        return this == TV;
+    }
+
+    /** The device tree's file name (the download keeps the base name). */
+    String deviceTree() {
+        if (ota()) return "DeviceTree.j255ap.im4p";
+        return members[0].substring(members[0].lastIndexOf('/') + 1);
+    }
+
+    /** The App cryptex member name in the IPSW, or null when the firmware has none. */
+    String appCryptex() {
+        for (String m : members) if (m.endsWith(".dmg")) return m;
+        return null;
+    }
+
+    /** Where this device's root, firmware and logs are. */
+    File home(Context c) {
+        if (subdirectory == null) return c.getFilesDir();
+        File d = new File(c.getFilesDir(), subdirectory);
+        d.mkdirs();
+        return d;
+    }
+
+    /**
+     * The devices in the order the guide and Settings list them: the phone, then the others
+     * from the nearest to it to the furthest.
+     */
+    static Device[] listed() {
+        return new Device[] {PHONE, DUO, PAD, MAC, WATCH, TV, HOMEVIEW};
+    }
+
+    /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
+    boolean installed(Context c) {
+        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
+        return new File(home, "root/sbin/launchd").exists();
+    }
+
+    /** Resolve the same physical panel for the settings preview and both guest renderers. */
+    static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
+        android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display d = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        android.view.Display.Mode mode = d == null ? null : d.getMode();
+        int w = mode == null ? 0 : mode.getPhysicalWidth();
+        int h = mode == null ? 0 : mode.getPhysicalHeight();
+        android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
+        int longSide = Math.max(w, h);
+        int navigation = 0;
+        if (mode != null && android.os.Build.VERSION.SDK_INT >= 30
+                && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) {
+            navigation = navigationHeight(c, d, longSide);
+        }
+        return new PhoneDisplay(points, quality, power != null && power.isPowerSaveMode(),
+                Math.min(w, h), longSide, navigation);
+    }
+
+    /** The persistent navigation bar in physical pixels, independent of transient visibility. */
+    @android.annotation.TargetApi(30)
+    private static int navigationHeight(Context c, android.view.Display display, int longSide) {
+        try {
+            // Kernel boots with an application context. Window metrics need a visual
+            // context for the phone display even if Settings is on another display.
+            Context window = c instanceof android.app.Activity && c.getDisplay() != null
+                    && c.getDisplay().getDisplayId() == display.getDisplayId() ? c
+                    : c.createDisplayContext(display).createWindowContext(
+                            android.view.WindowManager.LayoutParams.TYPE_APPLICATION, null);
+            android.view.WindowMetrics metrics = window.getSystemService(android.view.WindowManager.class)
+                    .getMaximumWindowMetrics();
+            android.graphics.Rect bounds = metrics.getBounds();
+            android.graphics.Insets nav = metrics.getWindowInsets().getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.navigationBars());
+            int extent = Math.max(bounds.width(), bounds.height());
+            int bar = Math.max(nav.bottom, Math.max(nav.left, nav.right));
+            return extent > 0 ? Math.round((float) bar * longSide / extent) : 0;
+        } catch (IllegalArgumentException | IllegalStateException unavailable) {
+            return 0;
+        }
+    }
+
+    /** Panel prefs: iPad display zoom in percent (100..140). Above 100, iPadOS is told a
+     *  smaller logical screen of the same shape and pixel count, so its fonts and icons grow
+     *  by that factor. */
+    static final String PAD_DISPLAY_ZOOM = "pad_display_zoom";
+
+    /** The chosen iPad display zoom in percent (100, 110, ..., 140); 100 when unset or bad. */
+    static int padDisplayZoom(Context c) {
+        int z = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getInt(PAD_DISPLAY_ZOOM, 100);
+        return z >= 100 && z <= 140 && z % 10 == 0 ? z : 100;
+    }
+
+    /** Full-screen even physical pixel dimensions {width, height} for iPad at 2x scale, after
+     *  the display zoom: both sides are divided by it (rounded to even), keeping the shape. */
+    static int[] padPanelSize(Context c) {
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        // The iPad's panel follows the display's natural panel (landscape on a tablet),
+        // not the orientation it is held in: its own rotation still applies.
+        int[] dm = displayMetrics(c, disp);
+        int zoom = padDisplayZoom(c);
+        if (zoom != 100) {
+            dm[0] = Math.round(dm[0] * 100f / zoom);
+            dm[1] = Math.round(dm[1] * 100f / zoom);
+        }
+        return new int[] {
+                Math.max(320, Math.min(4096, dm[0] & ~1)),
+                Math.max(320, Math.min(4096, dm[1] & ~1))
+        };
+    }
+
+    private static boolean duoDisplaysLogged;
+    private static volatile long duoFoldCacheAt;
+    private static volatile boolean duoFoldCached;
+    private static volatile String[] duoStateNames;
+
+    /** Invalidate the short fold-state cache (called when the display changes / on start). */
+    static void invalidateDuoFoldCache() { duoFoldCacheAt = 0; }
+
+    private static String runDeviceStateCommand(String... args) {
+        try {
+            String[] cmd = new String[args.length + 1];
+            cmd[0] = "/system/bin/cmd";
+            System.arraycopy(args, 0, cmd, 1, args.length);
+            java.lang.Process p = new java.lang.ProcessBuilder(cmd).redirectErrorStream(true).start();
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(p.getInputStream()));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line).append('\n');
+            r.close();
+            if (!p.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)) p.destroy();
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Map DeviceStateManager state identifiers to their names (CLOSED, OPENED, ...). */
+    private static String[] duoStateNames() {
+        String[] cached = duoStateNames;
+        if (cached != null) return cached;
+        String out = runDeviceStateCommand("device_state", "print-states");
+        String[] names = new String[32];
+        int at = 0;
+        while ((at = out.indexOf("identifier=", at)) >= 0) {
+            int eq = at + "identifier=".length();
+            int comma = out.indexOf(',', eq);
+            if (comma < 0) break;
+            int id;
+            try {
+                id = Integer.parseInt(out.substring(eq, comma).trim());
+            } catch (NumberFormatException e) {
+                break;
+            }
+            int nq = out.indexOf("name='", comma);
+            if (nq < 0) break;
+            int ne = out.indexOf('\'', nq + 6);
+            if (ne < 0) break;
+            if (id >= 0 && id < names.length) names[id] = out.substring(nq + 6, ne);
+            at = ne;
+        }
+        duoStateNames = names;
+        return names;
+    }
+
+    /** Pixel area of a display's current mode (real pixels, not density-scaled). */
+    private static long duoDisplayArea(android.view.Display d) {
+        if (d == null) return 0;
+        android.view.Display.Mode m = d.getMode();
+        long w = m != null ? m.getPhysicalWidth() : 0;
+        long h = m != null ? m.getPhysicalHeight() : 0;
+        if (w <= 0 || h <= 0) { w = d.getWidth(); h = d.getHeight(); }
+        return w * h;
+    }
+
+    /** Fallback if DeviceStateManager can't be read: the active display's area compared with
+     *  the largest display listed.  It only works where DisplayManager lists both panels. */
+    private static boolean duoFoldedFromArea(Context c) {
+        try {
+            android.hardware.display.DisplayManager dm = (android.hardware.display.DisplayManager)
+                    c.getSystemService(Context.DISPLAY_SERVICE);
+            if (dm == null) return false;
+            android.view.Display active = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            if (active == null) return false;
+            long activeArea = duoDisplayArea(active);
+            android.view.Display[] all = dm.getDisplays("android.hardware.display.category.ALL_INCLUDING_DISABLED");
+            if (all == null || all.length < 2) all = dm.getDisplays();
+            if (all == null) all = new android.view.Display[0];
+            long maxArea = 0;
+            for (android.view.Display d : all) maxArea = Math.max(maxArea, duoDisplayArea(d));
+            if (!duoDisplaysLogged) {
+                duoDisplaysLogged = true;
+                android.util.Log.i("iDroid", "duoFolded fallback: displays=" + all.length
+                        + " activeArea=" + activeArea + " maxArea=" + maxArea);
+            }
+            return activeArea > 0 && maxArea > activeArea;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static boolean queryDuoFolded(Context c) {
+        String raw = runDeviceStateCommand("device_state", "print-state").trim();
+        int state = -1;
+        try {
+            state = Integer.parseInt(raw);
+        } catch (NumberFormatException ignored) {
+        }
+        String name = null;
+        if (state >= 0) {
+            String[] names = duoStateNames();
+            if (names != null && state < names.length) name = names[state];
+        }
+        if (name != null) {
+            String n = name.toUpperCase(java.util.Locale.ROOT);
+            boolean folded;
+            if (n.contains("OUTER") || n.contains("CLOSED") || n.contains("FOLDED")) folded = true;
+            else if (n.contains("INNER") || (n.contains("OPEN") && !n.contains("HALF"))) folded = false;
+            else folded = duoFoldedFromArea(c);
+            if (!duoDisplaysLogged) {
+                duoDisplaysLogged = true;
+                android.util.Log.i("iDroid", "duoFolded: device_state=" + state
+                        + " name=" + name + " folded=" + folded);
+            }
+            return folded;
+        }
+        boolean folded = duoFoldedFromArea(c);
+        if (!duoDisplaysLogged) {
+            duoDisplaysLogged = true;
+            android.util.Log.i("iDroid", "duoFolded: no device_state; area fallback folded=" + folded);
+        }
+        return folded;
+    }
+
+    /** Whether the active Android display is the folded cover rather than the unfolded inner.
+     *  Uses Android's DeviceStateManager state name (generic across foldables; no panel
+     *  resolution or state id is assumed), with a short cache. */
+    static boolean duoFolded(Context c) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (duoFoldCacheAt != 0 && now - duoFoldCacheAt < 500) return duoFoldCached;
+        boolean folded = queryDuoFolded(c);
+        duoFoldCached = folded;
+        duoFoldCacheAt = now;
+        return folded;
+    }
+
+    static final String DUO_OUTER_FULLSCREEN = "duo_outer_fullscreen";
+    static final String DUO_INNER_FIXED_LANDSCAPE = "duo_inner_fixed_landscape";
+
+    /** Whether the unfolded inner screen always uses the iPhone Duo landscape layout. Off
+     *  (default) follows the Android display's orientation. The folded outer screen is
+     *  unaffected (it always uses the unfolded portrait layout). */
+    static boolean duoInnerFixedLandscape(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(DUO_INNER_FIXED_LANDSCAPE, false);
+    }
+
+    /** Whether the folded outer screen is filled at its own physical resolution.  On = fold/
+     *  unfold may restart the guest to re-layout at the new logical size; Off = outer keeps
+     *  letterbox bars and fold/unfold does not restart the guest.  Default on. */
+    static boolean duoOuterFullscreen(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(DUO_OUTER_FULLSCREEN, false);
+    }
+
+    private static int[] currentPhysicalSize(Context c) {
+        try {
+            android.hardware.display.DisplayManager dm = (android.hardware.display.DisplayManager)
+                    c.getSystemService(Context.DISPLAY_SERVICE);
+            android.view.Display d = dm != null ? dm.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+            if (d != null) {
+                android.view.Display.Mode m = d.getMode();
+                int w = m != null ? m.getPhysicalWidth() : 0;
+                int h = m != null ? m.getPhysicalHeight() : 0;
+                if (w > 0 && h > 0) return new int[] {w, h};
+                android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
+                d.getRealMetrics(metrics);
+                if (metrics.widthPixels > 0 && metrics.heightPixels > 0)
+                    return new int[] {metrics.widthPixels, metrics.heightPixels};
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("iDroid", "duoPanelSize", e);
+        }
+        return null;
+    }
+
+    /** Logical Duo panel size.
+     *  Outer full-screen OFF (default): the Duo native unfolded logical screen 2007x2853, so
+     *  iOS keeps the Duo screen type/layout (wide landscape, Duo status); both hosts letterbox
+     *  and fold/unfold does not restart the guest.
+     *  Outer full-screen ON: the current active display's physical resolution, full-screen on
+     *  both; folding/unfolding restarts the guest with the new logical size. */
+    static int[] duoPanelSize(Context c) {
+        if (duoOuterFullscreen(c)) {
+            int[] cur = currentPhysicalSize(c);
+            if (cur != null) return cur;
+        }
+        return new int[] {2007, 2853};
+    }
+
+    /** Display metrics {widthPixels, heightPixels, densityDpi} for a specific display (or resources fallback). */
+    @SuppressWarnings("deprecation")
+    private static int[] displayMetrics(Context c, android.view.Display disp) {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        int rawW, rawH;
+        if (disp != null) {
+            disp.getRealMetrics(dm);
+            android.view.Display.Mode mode = disp.getMode();
+            if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0) {
+                rawW = mode.getPhysicalWidth();
+                rawH = mode.getPhysicalHeight();
+            } else {
+                rawW = dm.widthPixels;
+                rawH = dm.heightPixels;
+            }
+        } else {
+            dm = c.getResources().getDisplayMetrics();
+            rawW = dm.widthPixels;
+            rawH = dm.heightPixels;
+        }
+        return new int[] {rawW, rawH, dm.densityDpi};
+    }
+
+    /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */
+    static int[] macTargetDisplayMetrics(Context c) {
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = ExternalDisplay.pickBootDisplay(c);
+        if (disp == null && dman != null) disp = dman.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        return displayMetrics(c, disp);
+    }
+
+    /**
+     * The display's physical resolution in the orientation it is shown in now:
+     * {widthPixels, heightPixels, densityDpi}. Display.Mode's physical width and height keep
+     * the panel's own (usually landscape) order, while getRealMetrics returns the current
+     * rotation's size, so the mode's long and short sides are put in the real metrics' order.
+     */
+    @SuppressWarnings("deprecation")
+    private static int[] orientedDisplayMetrics(Context c, android.view.Display disp) {
+        int[] metrics = displayMetrics(c, disp);
+        if (disp == null) return metrics;
+        android.util.DisplayMetrics real = new android.util.DisplayMetrics();
+        disp.getRealMetrics(real);
+        if (real.widthPixels <= 0 || real.heightPixels <= 0) return metrics;
+        boolean portrait = real.heightPixels > real.widthPixels;
+        int longSide = Math.max(metrics[0], metrics[1]);
+        int shortSide = Math.min(metrics[0], metrics[1]);
+        return new int[] {
+                portrait ? shortSide : longSide,
+                portrait ? longSide : shortSide,
+                metrics[2]
+        };
+    }
+
+    /** Built-in display metrics {widthPixels, heightPixels, densityDpi} in its current orientation, for local macOS. */
+    static int[] macLocalDisplayMetrics(Context c) {
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        return orientedDisplayMetrics(c, disp);
+    }
+
+    /** Optional max width cap for the local macOS display (0 = Auto / up to 2560 px). */
+    enum MacResolutionCap {
+        AUTO(0),
+        W1920(1920),
+        W1600(1600),
+        W1440(1440),
+        W1280(1280);
+
+        private static final String PREF = "mac_local_max_width";
+        final int maxWidth;
+
+        MacResolutionCap(int maxWidth) {
+            this.maxWidth = maxWidth;
+        }
+
+        static MacResolutionCap fromMaxWidth(int maxWidth) {
+            for (MacResolutionCap cap : values()) if (cap.maxWidth == maxWidth) return cap;
+            return AUTO;
+        }
+
+        static MacResolutionCap current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
+    /** Display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio in its current orientation. */
+    static int[] macPanelGeometry(Context c) {
+        android.view.Display external = ExternalDisplay.pickBootDisplay(c);
+        int[] dm = external != null ? displayMetrics(c, external) : macLocalDisplayMetrics(c);
+        return MacDesktop.resolvePanelGeometry(
+                MacDesktopPrefs.load(c), external != null, MacResolutionCap.current(c).maxWidth,
+                dm[0], dm[1], dm[2]);
+    }
+
+    /**
+     * The guide's words are about iOS on an iPhone; for another device they name its system
+     * and it instead (styles kept), and an OTA update where that is what its firmware is.
+     */
+    CharSequence words(CharSequence text) {
+        if (this == PHONE || text == null) return text;
+        android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
+        String[][] swaps = {{PHONE.name, name}, {PHONE.kind, kind}, {PHONE.system, system}, {"IPSW", ota() ? "OTA" : "IPSW"}};
+        for (String[] swap : swaps)
+            for (int at = 0; (at = b.toString().indexOf(swap[0], at)) >= 0; at += swap[1].length())
+                b.replace(at, at + swap[0].length(), swap[1]);
+        return b;
+    }
+
+    private static volatile Device current;
+
+    private static File choice(Context c) {
+        return new File(c.getFilesDir(), "device");
+    }
+
+    /** The device the app is now. */
+    static Device current(Context c) {
+        Device d = current;
+        if (d != null) return d;
+        d = PHONE;
+        try {
+            String name = new String(Files.readAllBytes(choice(c).toPath()), StandardCharsets.UTF_8).trim();
+            for (Device x : values()) if (x.model.equals(name)) d = x;
+        } catch (IOException e) {
+            // no choice made: the phone
+        }
+        current = d;
+        return d;
+    }
+
+    /** Makes the app this device from now on; through Kernel.switchTo, which ends the one that runs. */
+    static void select(Context c, Device d) {
+        try {
+            if (d == PHONE) Files.deleteIfExists(choice(c).toPath());
+            else Files.write(choice(c).toPath(), d.model.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            android.util.Log.w("iDroid", "cannot keep the choice of device", e);
+            return;
+        }
+        current = d;
+    }
+}

@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.graphics.RectF;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.MotionEvent;
+
+import java.io.DataInputStream;
+import java.io.File;
+import java.io.IOException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+
+/** macOS 26B131 handles direct taps in open menus, but not on their titles. */
+final class MacMenuBar {
+    private static final Executor worker = Executors.newSingleThreadExecutor();
+    private static final int TIMEOUT_MS = 250;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable timeout = this::restore;
+    private final File home;
+    private final int slop;
+    private final Consumer<MotionEvent> direct;
+    private MotionEvent down, up;
+    private PanelLink link;
+    private float x, y;
+    private float hoverX, hoverY;  // the menu bar edge, for the hover that reveals it
+    private boolean edge, checking, visible;
+
+    MacMenuBar(File home, int slop, Consumer<MotionEvent> direct) {
+        this.home = home;
+        this.slop = slop;
+        this.direct = direct;
+    }
+
+    // Only a single, short tap near the top can become a menu click. Ask
+    // Aqua for the actual bounds (including HiDPI) off the input thread.
+    boolean begin(MotionEvent e, RectF screen, PanelLink target, int quarterTurns) {
+        restore();
+        if (checking || !screen.contains(e.getX(), e.getY())) return false;
+        float u = (e.getX() - screen.left) / screen.width();
+        float v = (e.getY() - screen.top) / screen.height();
+        // The menu bar is at the top of the view (the app turns the guest's picture so the
+        // desktop's top is the view's); the pointer goes to its place in the panel's axes.
+        switch (quarterTurns & 3) {
+            case 1: x = 1f - v; y = u; hoverX = 1f; hoverY = u; break;
+            case 2: x = 1f - u; y = 1f - v; hoverX = 1f - u; hoverY = 1f; break;
+            case 3: x = v; y = 1f - u; hoverX = 0f; hoverY = 1f - u; break;
+            default: x = u; y = v; hoverX = u; hoverY = 0f; break;
+        }
+        if (v > 0.1f) return false;
+        edge = e.getY() - screen.top <= slop;
+        link = target;
+        down = MotionEvent.obtain(e);
+        ui.postDelayed(timeout, TIMEOUT_MS);
+        checking = true;
+        worker.execute(() -> {
+            int height = height();
+            ui.post(() -> {
+                checking = false;
+                if (down == null) return;
+                visible = height > 0;
+                boolean hit = visible ? v * 65535 < height : height == 0 && edge;
+                if (!hit) restore();
+                else if (up != null) finish();
+            });
+        });
+        return true;
+    }
+
+    private int height() {
+        try (HostSocket socket = MacInputSource.connect(home)) {
+            socket.setSoTimeout(TIMEOUT_MS);
+            socket.getOutputStream().write('M');
+            return new DataInputStream(socket.getInputStream()).readUnsignedShort();
+        } catch (IOException ignored) {
+            return -1; // Not logged in yet, an older guest, or no reply.
+        }
+    }
+
+    boolean follow(MotionEvent e) {
+        if (down == null) return false;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_CANCEL ||
+                (action == MotionEvent.ACTION_UP && (e.getFlags() & MotionEvent.FLAG_CANCELED) != 0)) {
+            cancel();
+            return true;
+        }
+        if (!stillTap(e)) {
+            restore(); // Let the digitizer see the original down before a drag or pinch.
+            return false;
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            up = MotionEvent.obtain(e);
+            if (!checking) finish();
+        }
+        return true;
+    }
+
+    private boolean stillTap(MotionEvent e) {
+        if (e.getPointerCount() != 1 || e.getEventTime() - down.getEventTime() > TIMEOUT_MS) return false;
+        // A drag may cross the threshold and return within a single frame.
+        int n = e.getHistorySize();
+        for (int i = 0; i <= n; ++i) {
+            float dx = (i == n ? e.getX() : e.getHistoricalX(i)) - down.getX();
+            float dy = (i == n ? e.getY() : e.getHistoricalY(i)) - down.getY();
+            if (dx * dx + dy * dy > slop * slop) return false;
+        }
+        return true;
+    }
+
+    private void finish() {
+        // At the hidden edge only hover. Pressing there would click the
+        // full-screen app underneath before the menu bar slides into view.
+        long start = PanelView.timeOf(down);
+        link.pointer(start, 0, PanelLink.POINTER_ABSOLUTE, visible ? x : hoverX, visible ? y : hoverY);
+        if (visible) {
+            link.pointer(start, 1, PanelLink.POINTER_ABSOLUTE, x, y);
+            link.pointer(PanelView.timeOf(up), 0, PanelLink.POINTER_ABSOLUTE, x, y);
+        }
+        cancel();
+    }
+
+    void restore() {
+        if (down == null) return;
+        direct.accept(down);
+        if (up != null) direct.accept(up);
+        cancel();
+    }
+
+    void cancel() {
+        if (down == null) return;
+        ui.removeCallbacks(timeout);
+        down.recycle();
+        if (up != null) up.recycle();
+        down = up = null;
+        link = null;
+    }
+}
