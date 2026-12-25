@@ -438,4 +438,50 @@
     <string name="settings_priv_status_shizuku_root">已就绪（Shizuku Root）</string>
     <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）</string>
     <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
+
+    <!-- 内存状态页面 -->
+    <string name="settings_memory">内存</string>
+    <string name="settings_memory_detail">查看系统内存、ZRAM、macOS 与 GPU 占用</string>
+    <string name="settings_memory_note">实时显示内存状态，每 2 秒自动刷新；点按“最近刷新”可立即刷新。PSS 按比例分摊共享页；Swap 是已换出到 ZRAM 的内存。</string>
+    <string name="memory_refresh">最近刷新</string>
+    <string name="memory_refresh_detail">每 2 秒自动刷新 · 点按立即刷新</string>
+    <string name="memory_reading">读取中…</string>
+    <string name="memory_value_na">—</string>
+    <string name="memory_section_system">系统内存</string>
+    <string name="memory_total">物理内存</string>
+    <string name="memory_available">可用内存（MemAvailable）</string>
+    <string name="memory_used">已用内存（总量 − 可用）</string>
+    <string name="memory_swap">ZRAM Swap</string>
+    <string name="memory_ion">ION / GPU 内存</string>
+    <string name="memory_section_macos">macOS 虚拟机</string>
+    <string name="memory_mac_guest">macOS guest</string>
+    <string name="memory_mac_gpu">GPU host（libgpuhost）</string>
+    <string name="memory_mac_app">Xpple 应用进程</string>
+    <string name="memory_mac_total">macOS 合计</string>
+    <string name="memory_mac_none">未检测到 macOS 虚拟机进程</string>
+    <string name="memory_section_top">macOS 进程 Top 10</string>
+    <string name="memory_section_gpu">GPU 渲染</string>
+    <string name="memory_gpu_frame">帧耗时（最近窗口）</string>
+    <string name="memory_gpu_display">交付帧（最近窗口）</string>
+    <string name="memory_gpu_cache">GPU 缓存峰值</string>
+    <string name="memory_gpu_log_missing">未找到 gpu-host.log</string>
+    <string name="memory_percent_value">%1$s（%2$.1f%%）</string>
+    <string name="memory_swap_value">已用 %1$s / 总计 %2$s · ZRAM 压缩占用 %3$s</string>
+    <string name="memory_ion_value">ION 已用 %1$s（缓存 %2$s）· GPU 驱动 %3$s</string>
+    <string name="memory_guest_value">%1$d 个进程 · PSS %2$s · Swap %3$s</string>
+    <string name="memory_pss_swap_value">PSS %1$s · Swap %2$s</string>
+    <string name="memory_top_detail">PSS %1$s · Swap %2$s · PID %3$d</string>
+    <string name="memory_mac_total_value">PSS %1$s · 含换出 %2$s · 占物理内存 %3$.1f%%</string>
+    <string name="memory_gpu_frame_value">%1$d 帧 / %2$.2f 秒 · 中位 %3$.1f ms · 最长 %4$.1f ms</string>
+    <string name="memory_gpu_display_value">%1$d 帧 / %2$.2f 秒 · %3$d presents · 丢帧 %4$d</string>
+    <string name="memory_gpu_cache_value">渲染目标池峰值 %1$s · 纹理驻留峰值 %2$s</string>
+
+    <!-- Guest 渲染模式（显示与图形） -->
+    <string name="settings_render_mode">渲染模式</string>
+    <string name="settings_render_mode_summary">macOS guest：清晰度（2x）或性能（1x 逻辑分辨率）</string>
+    <string name="settings_render_mode_quality">清晰度模式（2x）</string>
+    <string name="settings_render_mode_performance">性能模式（1x）</string>
+    <string name="settings_render_mode_quality_detail">清晰度模式 · 2x · 当前 %1$s</string>
+    <string name="settings_render_mode_performance_detail">性能模式 · 1x · 当前 %1$s</string>
+    <string name="settings_render_mode_help">仅用于 macOS guest。清晰度模式（默认）以 2x 渲染，匹配物理屏像素。性能模式以 1x 逻辑分辨率渲染（例如 Find N5 为 1240×1124，而不是 2480×2248），PanelView 再把这个画面放大到物理屏。下次启动 macOS 时生效。</string>
 </resources>

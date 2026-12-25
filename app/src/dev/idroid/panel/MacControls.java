@@ -100,7 +100,7 @@ final class MacControls extends FrameLayout {
     private boolean barOpen, keyboardOpen, imeVisible;
     private boolean blackedOut, phoneTouchActive, wakingFromBlackout;
     private int topInset;
-    private final java.util.BitSet pressedKeys = new java.util.BitSet();
+    private final MacKeyMap.HeldKeys pressedKeys = new MacKeyMap.HeldKeys();
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
     private Runnable onBarChange;
@@ -508,9 +508,19 @@ final class MacControls extends FrameLayout {
     void releaseAllKeys() {
         stopUnicode();
         releaseLatchedModifiers();
-        for (int key = pressedKeys.nextSetBit(0); key >= 0; key = pressedKeys.nextSetBit(key + 1))
-            sendHid(key, false);
-        pressedKeys.clear();
+        releasePhysicalKeys(pressedKeys.clear());
+    }
+
+    void inputDeviceRemoved(int deviceId) {
+        java.util.BitSet released = pressedKeys.removeDevice(deviceId);
+        releasePhysicalKeys(released);
+        if (MacKeyMap.HeldKeys.consumesLatch(released)) releaseLatchedModifiers();
+    }
+
+    private void releasePhysicalKeys(java.util.BitSet released) {
+        for (int key = released.nextSetBit(0); key >= 0; key = released.nextSetBit(key + 1))
+            if (latched.get(key) == null) sendHid(key, false);
+        updateShortcuts();
     }
 
     @Override
@@ -741,8 +751,14 @@ final class MacControls extends FrameLayout {
                 if (down) tapHid(usage, e.isShiftPressed());
                 return true;
             }
-            if (mod && pressedKeys.get(usage) == down) return true;
-            pressedKeys.set(usage, down);
+            int deviceId = e.getDeviceId();
+            if (down) {
+                boolean repeat = pressedKeys.pressedBy(deviceId, usage);
+                if (mod && repeat) return true;
+                if (!pressedKeys.press(deviceId, usage) && !repeat) return true;
+            } else if (!pressedKeys.release(deviceId, usage)) {
+                return true;
+            }
             if (latched.get(usage) == null) sendHid(usage, down);
             if (mod) updateShortcuts();
             if (!down && !mod) releaseLatchedModifiers();
@@ -778,7 +794,7 @@ final class MacControls extends FrameLayout {
 
     private void updateShortcuts() {
         boolean show = latched.size() == 1 && latched.get(HID_LGUI) != null
-                && pressedKeys.nextSetBit(MacKeyMap.HID_LCTRL) < 0;
+                && !pressedKeys.hasModifier();
         shortcuts.setVisibility(show ? VISIBLE : GONE);
     }
 
@@ -835,7 +851,7 @@ final class MacControls extends FrameLayout {
                 Toast.makeText(getContext(), R.string.mac_unicode_unsupported, Toast.LENGTH_LONG).show();
                 return false;
             }
-            if (latched.size() == 0 && pressedKeys.nextSetBit(MacKeyMap.HID_LCTRL) < 0) {
+            if (latched.size() == 0 && !pressedKeys.hasModifier()) {
                 PanelLink link = linkSupplier.get();
                 if (link != null && link.macText(text.toString())) return true;
                 Toast.makeText(getContext(), R.string.mac_unicode_retry, Toast.LENGTH_SHORT).show();
@@ -846,12 +862,15 @@ final class MacControls extends FrameLayout {
                 return false;
             }
         }
-        for (int i = 0; i < text.length(); i++) typeChar(text.charAt(i));
+        for (int i = 0; i < text.length(); i++) tapCharKey(MacKeyMap.charKey(text, i));
         return true;
     }
 
     private void typeChar(char c) {
-        int key = MacKeyMap.charKey(c);
+        tapCharKey(MacKeyMap.charKey(c));
+    }
+
+    private void tapCharKey(int key) {
         if (key != 0) tapHid(MacKeyMap.charUsage(key), MacKeyMap.charShifted(key));
     }
 

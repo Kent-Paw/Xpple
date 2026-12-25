@@ -38,6 +38,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * The app's settings: what the launcher's shortcut opens (a long press on the app's icon,
@@ -46,7 +47,7 @@ import java.util.List;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    private enum Page { MAIN, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, MEMORY, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -73,8 +74,17 @@ public final class SettingsActivity extends Activity {
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled;
+    private boolean micEnabled, cellularGranted;
     private boolean restartingMac;
+    private boolean memoryActive;
+    private boolean memoryRefreshing;
+    private TextView memoryRefreshDetail, memoryTotalDetail, memoryAvailableDetail, memoryUsedDetail,
+            memorySwapDetail, memoryIonDetail, memoryMacGuestDetail, memoryMacGpuDetail,
+            memoryMacAppDetail, memoryMacTotalDetail, memoryGpuFrameDetail, memoryGpuDisplayDetail,
+            memoryGpuCacheDetail;
+    private LinearLayout memoryTopGroup;
+    private final Handler memoryHandler = new Handler(Looper.getMainLooper());
+    private Runnable memoryTick;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
     private android.graphics.drawable.Drawable revealRestoreBg;
@@ -145,6 +155,7 @@ public final class SettingsActivity extends Activity {
         if (panelPrefs == null) panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
         panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefListener);
         if (Device.current(this) == Device.MAC) refreshMacTouchIfVisible();
+        if (page == Page.MEMORY && memoryTopGroup != null) startMemoryUpdates();
     }
 
     @Override protected void onResume() {
@@ -174,7 +185,7 @@ public final class SettingsActivity extends Activity {
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && micEnabled != MicLink.enabled(this)) render();
+                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
@@ -219,6 +230,9 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        memoryActive = false;
+        if (memoryTick != null) memoryHandler.removeCallbacks(memoryTick);
+        memoryTick = null;
         HostPrivilege.removeListener(privilegeListener);
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
@@ -368,6 +382,7 @@ public final class SettingsActivity extends Activity {
             if (!available(page)) page = Page.MAIN;
             textAsset = saved.getString("text");
             showDesktopSetup = saved.getBoolean("desktop_setup", false);
+            homeQuery = saved.getString("home_query", "");
         } else {
             Intent intent = getIntent();
             if (intent != null && intent.hasExtra(EXTRA_PAGE)) {
@@ -401,6 +416,7 @@ public final class SettingsActivity extends Activity {
         out.putString("page", page.name());
         out.putString("text", textAsset);
         out.putBoolean("desktop_setup", showDesktopSetup);
+        if (page == Page.MAIN) out.putString("home_query", homeQuery);
     }
 
     private void goBack() {
@@ -521,6 +537,7 @@ public final class SettingsActivity extends Activity {
             case CONTROLS: controls(); break;
             case APPS: apps(); break;
             case HARDWARE: hardware(); break;
+            case MEMORY: memory(); break;
             case LANGUAGE: language(); break;
             case SUPPORT: support(); break;
             case ABOUT: about(); break;
@@ -543,20 +560,22 @@ public final class SettingsActivity extends Activity {
                     results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
             MicLink.toggle(this, granted);
             render();
-            if (!granted && results.length > 0 && !isFinishing() && !isDestroyed()
-                    && !shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO)) {
-                Dialogs.builder(this).setTitle(R.string.mic_input).setMessage(R.string.mic_denied)
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .setPositiveButton(R.string.settings_title, (dialog, which) -> {
-                            try {
-                                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        android.net.Uri.fromParts("package", getPackageName(), null)));
-                            } catch (ActivityNotFoundException e) {
-                                openSettingsAction(Settings.ACTION_SETTINGS);
-                            }
-                        }).show();
-            }
+            if (!granted) permissionDenied(permissions, R.string.mic_input, R.string.mic_denied);
+        } else if (request == CellularLink.REQUEST) {
+            if (CellularLink.granted(this)) CellularLink.toggle(this, true);
+            else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
+            render();
         }
+    }
+
+    /** Android asks no more for a permission denied for good: only its settings can still allow it. */
+    private void permissionDenied(String[] permissions, int title, int message) {
+        if (permissions.length == 0 || isFinishing() || isDestroyed()
+                || shouldShowRequestPermissionRationale(permissions[0])) return;
+        Dialogs.builder(this).setTitle(title).setMessage(message)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_title, (dialog, which) -> appPermissions())
+                .show();
     }
 
     /** Whether a page has anything to show for the device that runs: asked before a row leads to it, and of a page restored. */
@@ -599,6 +618,10 @@ public final class SettingsActivity extends Activity {
         if (available(Page.HARDWARE))
             ui.leadingRow(g, R.drawable.ic_ui_home_hardware, neutral,
                     getString(R.string.settings_cat_hardware), null, null, v -> go(Page.HARDWARE));
+        if (available(Page.MEMORY))
+            ui.leadingRow(g, R.drawable.ic_ui_home_memory, neutral,
+                    getString(R.string.settings_memory), getString(R.string.settings_memory_detail), null,
+                    v -> go(Page.MEMORY));
         ui.leadingRow(g, R.drawable.ic_ui_home_language, neutral,
                 getString(R.string.settings_language), AppLanguage.summary(this), null,
                 v -> go(Page.LANGUAGE));
@@ -629,7 +652,7 @@ public final class SettingsActivity extends Activity {
         box.setTag("home_search");
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(14), 0, dp(14), 0);
+        box.setPadding(dp(14), dp(6), dp(14), dp(6));
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.RECTANGLE);
         bg.setCornerRadius(dp(24));
@@ -664,8 +687,10 @@ public final class SettingsActivity extends Activity {
         });
         box.addView(query, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
+        box.setMinimumHeight(dp(48));
         LinearLayout.LayoutParams params =
-                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
         params.topMargin = dp(4);
         params.bottomMargin = dp(10);
         body.addView(box, params);
@@ -742,7 +767,7 @@ public final class SettingsActivity extends Activity {
     private java.util.List<android.content.res.Resources> searchLocaleResources() {
         if (searchLocaleResources == null) {
             searchLocaleResources = new java.util.ArrayList<>();
-            String[] tags = {"en", "tr", "ja", "zh", "zh-Hant", "in", "ms", "ko", "ru", "th", "hi", "pl", "uk", "fil", "nl", "ro", "cs", "bn"};
+            String[] tags = {"ar", "bn", "cs", "de", "en", "es", "fil", "fr", "hi", "in", "ja", "ko", "ms", "nl", "pl", "ro", "ru", "th", "tr", "uk", "vi", "zh", "zh-Hant"};
             android.content.res.Configuration base =
                     new android.content.res.Configuration(getResources().getConfiguration());
             for (String tag : tags) {
@@ -787,6 +812,7 @@ public final class SettingsActivity extends Activity {
             case CONTROLS: res = R.string.settings_cat_controls; break;
             case APPS: res = R.string.settings_cat_apps; break;
             case HARDWARE: res = R.string.settings_cat_hardware; break;
+            case MEMORY: res = R.string.settings_memory; break;
             case LANGUAGE: res = R.string.settings_language; break;
             case SUPPORT: res = R.string.settings_cat_support; break;
             case ABOUT:
@@ -843,8 +869,10 @@ public final class SettingsActivity extends Activity {
     /** Localized row summaries are searchable even when their translations add no English keywords. */
     private int searchSummaryRes(int titleRes) {
         int summaryRes = 0;
-        if (titleRes == R.string.phone_pixel_perfect) summaryRes = R.string.phone_pixel_perfect_detail;
+        if (titleRes == R.string.phone_immersive) summaryRes = R.string.phone_immersive_detail;
+        else if (titleRes == R.string.phone_pixel_perfect) summaryRes = R.string.phone_pixel_perfect_detail;
         else if (titleRes == R.string.settings_dynamic_island) summaryRes = R.string.settings_dynamic_island_detail;
+        else if (titleRes == R.string.settings_lock_screen) summaryRes = R.string.settings_lock_screen_detail;
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
@@ -867,6 +895,8 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.camera_wide) summaryRes = R.string.camera_wide_detail;
         else if (titleRes == R.string.settings_beta) summaryRes = R.string.settings_beta_detail;
         else if (titleRes == R.string.settings_performance) summaryRes = R.string.settings_performance_detail;
+        else if (titleRes == R.string.settings_memory) summaryRes = R.string.settings_memory_detail;
+        else if (titleRes == R.string.settings_render_mode) summaryRes = R.string.settings_render_mode_summary;
         else if (titleRes == R.string.settings_feedback) summaryRes = R.string.settings_feedback_detail;
         else if (titleRes == R.string.settings_logs) summaryRes = R.string.settings_logs_detail;
         else if (titleRes == R.string.logs_text) summaryRes = R.string.logs_text_detail;
@@ -1050,6 +1080,10 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.phone_quality,
                     "quality render scale resolution 画质 渲染 分辨率", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.phone_immersive,
+                    "tall screen immersive tall screen aspect black bars vertical room "
+                            + searchTranslations(R.string.phone_immersive_detail),
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
             indexSetting(R.string.phone_pixel_perfect,
                     "pixel perfect alignment 像素 精确 对齐", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
@@ -1065,6 +1099,10 @@ public final class SettingsActivity extends Activity {
                         "dynamic island notch " + searchTranslations(islandRes),
                         R.drawable.ic_ui_home_display, indigo);
             }
+            indexSetting(R.string.settings_lock_screen,
+                    "lock screen cover sheet passcode wake sleep side button return entry "
+                            + "锁屏 锁定 密码 唤醒 返回 进入 鎖定畫面 密碼",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
             indexSetting(R.string.panel_guest,
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
@@ -1072,6 +1110,11 @@ public final class SettingsActivity extends Activity {
         if (current == Device.MAC) {
             indexSetting(R.string.settings_mac_resolution,
                     "display resolution scale dpi 1920 1600 1440 1280 gpu 分辨率 缩放 显示",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+        }
+        if (current == Device.MAC) {
+            indexSetting(R.string.settings_render_mode,
+                    "render mode performance clarity quality resolution 1x 2x 渲染 模式 性能 清晰度 清晰 分辨率 逻辑",
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
         }
         indexSetting(R.string.settings_refresh,
@@ -1148,7 +1191,15 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.nav_button,
                         "quick button floating ball 快捷按钮 悬浮球", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
+                if (Device.WATCH.installed(this))
+                    indexSetting(R.string.companion_alarms,
+                            "watchOS Apple Watch alarms 手表 闹钟", Page.CONTROLS,
+                            R.drawable.ic_ui_home_controls, purple);
                 if (MainActivity.hasPip(this)) {
+                    if (Device.WATCH.installed(this))
+                        indexSetting(R.string.companion_auto_float,
+                                "watchOS automatic floating Apple Watch 自动 手表 浮窗", Page.CONTROLS,
+                                R.drawable.ic_ui_home_controls, purple);
                     indexSetting(R.string.settings_pip,
                             "picture in picture floating window 画中画 小窗 悬浮窗", Page.CONTROLS,
                             R.drawable.ic_ui_home_controls, purple);
@@ -1252,11 +1303,23 @@ public final class SettingsActivity extends Activity {
                         "location gps permission 位置 定位 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
+            if (CellularLink.supported(this)) {
+                indexSetting(R.string.cellular_status,
+                        "cellular signal sim carrier phone permission 蜂窝 信号 双卡 运营商 电话 权限", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+            }
             if (Build.VERSION.SDK_INT >= 37) {
                 indexSetting(R.string.net_lan,
                         "local network permission lan 局域网 本地网络 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
+        }
+
+        // MEMORY
+        if (available(Page.MEMORY)) {
+            indexSetting(R.string.settings_memory,
+                    "memory ram pss swap zram gpu cache 内存 占用 可用 虚拟内存 显存 缓存", Page.MEMORY,
+                    R.drawable.ic_ui_home_memory, grey);
         }
 
         // LANGUAGE
@@ -1615,6 +1678,14 @@ public final class SettingsActivity extends Activity {
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
+            ui.switchRow(screen, getString(R.string.phone_immersive),
+                    getString(R.string.phone_immersive_detail),
+                    prefs.getBoolean(PhoneDisplay.IMMERSIVE, false),
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(PhoneDisplay.IMMERSIVE, checked).apply();
+                        hint = getString(R.string.phone_next_boot);
+                        render();
+                    });
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
             ui.switchRow(group(null), getString(R.string.phone_pixel_perfect),
@@ -1642,6 +1713,11 @@ public final class SettingsActivity extends Activity {
                 });
             });
             ui.footer(islandGroup, getString(R.string.settings_dynamic_island_detail));
+            ui.switchRow(group(null), getString(R.string.settings_lock_screen),
+                    getString(R.string.settings_lock_screen_detail),
+                    panelPrefs.getBoolean(LockScreen.LOCK_PREF, false),
+                    (button, checked) -> panelPrefs.edit()
+                            .putBoolean(LockScreen.LOCK_PREF, checked).apply());
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
@@ -1685,6 +1761,16 @@ public final class SettingsActivity extends Activity {
                 rowView.setAlpha(0.55f);
                 if (rowView.getChildCount() > 1) rowView.getChildAt(1).setVisibility(View.GONE);
             }
+        }
+        if (current == Device.MAC) {
+            boolean performance = Device.performanceRendering(this);
+            int[] guest = Device.macPanelGeometry(this);
+            String dims = guest[0] + "\u00d7" + guest[1];
+            String detail = getString(performance
+                    ? R.string.settings_render_mode_performance_detail
+                    : R.string.settings_render_mode_quality_detail, dims);
+            ui.row(rate, getString(R.string.settings_render_mode), detail,
+                    R.string.settings_render_mode_help, v -> chooseRenderMode(performance));
         }
         ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
                 R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
@@ -1745,8 +1831,21 @@ public final class SettingsActivity extends Activity {
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
         }
+        if (current == Device.PHONE && Device.WATCH.installed(this)) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(g, getString(R.string.companion_alarms),
+                    getString(R.string.companion_alarms_detail),
+                    prefs.getBoolean(NativeAlarms.ENABLED, false),
+                    (button, checked) -> prefs.edit().putBoolean(NativeAlarms.ENABLED, checked).apply());
+        }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            if (Device.WATCH.installed(this)) {
+                ui.switchRow(g, getString(R.string.companion_auto_float),
+                        getString(R.string.companion_auto_float_detail),
+                        prefs.getBoolean(WatchActivity.AUTO_FLOAT, false),
+                        (button, checked) -> prefs.edit().putBoolean(WatchActivity.AUTO_FLOAT, checked).apply());
+            }
             boolean on = prefs.getBoolean(MainActivity.PIP, false);
             ui.switchRow(g, getString(R.string.settings_pip),
                     getString(on ? R.string.settings_pip_on : R.string.settings_pip_off, current.words(current.kind)), on,
@@ -1914,6 +2013,17 @@ public final class SettingsActivity extends Activity {
         if (current.ios())
             locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
                     v -> appPermissions());
+        cellularGranted = CellularLink.granted(this);
+        if (CellularLink.supported(this)) {
+            boolean optedIn = CellularLink.optedIn(this);
+            ui.switchRow(g, getString(R.string.cellular_status),
+                    getString(optedIn && !cellularGranted ? R.string.cellular_status_revoked
+                            : R.string.cellular_status_detail), optedIn,
+                    (button, checked) -> {
+                        CellularLink.toggle(this, checked);
+                        button.post(this::render);
+                    });
+        }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
         }
@@ -2062,11 +2172,13 @@ public final class SettingsActivity extends Activity {
             item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             item.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             item.setContentDescription(labels[i]);
-            item.setTextColor(i == current ? ui.bg : ui.textSecondary);
+            item.setTextColor(i == current ? ui.onAccent : ui.textSecondary);
             android.graphics.drawable.RippleDrawable ripple = new android.graphics.drawable.RippleDrawable(
                     ColorStateList.valueOf(rippleColor), null,
                     new android.graphics.drawable.ColorDrawable(Color.WHITE));
             item.setBackground(ripple);
+            item.setPadding(dp(6), dp(8), dp(6), dp(8));
+            item.setMinimumHeight(dp(34));
             item.setOnClickListener(v -> {
                 if (ThemePrefs.mode(this) == mode || !thumb.isEnabled()) return;
                 thumb.setEnabled(false);
@@ -2080,27 +2192,45 @@ public final class SettingsActivity extends Activity {
             items[i] = item;
 
             LinearLayout.LayoutParams itemParams =
-                    new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1);
+                    new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+            itemParams.gravity = Gravity.CENTER_VERTICAL;
             itemParams.leftMargin = i == 0 ? 0 : dp(2);
             itemParams.rightMargin = i == labels.length - 1 ? 0 : dp(2);
             labelRow.addView(item, itemParams);
         }
         segments.addView(labelRow, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL));
 
-        segments.post(() -> {
-            if (current < 0 || current >= items.length) return;
-            View selected = items[current];
-            android.view.ViewGroup.LayoutParams lp = thumb.getLayoutParams();
-            lp.width = selected.getWidth();
-            lp.height = selected.getHeight();
-            thumb.setLayoutParams(lp);
-            thumb.setX(selected.getLeft());
+        segments.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                                       int ol, int ot, int or, int ob) {
+                if (current < 0 || current >= items.length) {
+                    segments.removeOnLayoutChangeListener(this);
+                    return;
+                }
+                View selected = items[current];
+                if (selected.getWidth() > 0 && selected.getHeight() > 0) {
+                    segments.removeOnLayoutChangeListener(this);
+                    int innerHeight = labelRow.getHeight()
+                            - labelRow.getPaddingTop() - labelRow.getPaddingBottom();
+                    android.view.ViewGroup.LayoutParams lp = thumb.getLayoutParams();
+                    lp.width = selected.getWidth();
+                    lp.height = Math.max(selected.getHeight(), innerHeight);
+                    pill.setCornerRadius(lp.height / 2f);
+                    track.setCornerRadius(segments.getHeight() / 2f);
+                    thumb.setLayoutParams(lp);
+                    thumb.setX(selected.getLeft());
+                }
+            }
         });
 
+        segments.setMinimumHeight(dp(40));
         LinearLayout.LayoutParams trackParams =
-                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
         trackParams.topMargin = dp(12);
         box.addView(segments, trackParams);
         ui.addGroupItem(card, box);
@@ -2114,9 +2244,14 @@ public final class SettingsActivity extends Activity {
                 .setInterpolator(new android.view.animation.DecelerateInterpolator(1.2f))
                 .start();
         android.view.ViewGroup.LayoutParams lp = thumb.getLayoutParams();
-        if (lp.width != target.getWidth() || lp.height != target.getHeight()) {
+        View row = target.getParent() instanceof View ? (View) target.getParent() : null;
+        int fullHeight = row != null
+                ? row.getHeight() - row.getPaddingTop() - row.getPaddingBottom()
+                : target.getHeight();
+        int targetHeight = Math.max(target.getHeight(), fullHeight);
+        if (lp.width != target.getWidth() || lp.height != targetHeight) {
             lp.width = target.getWidth();
-            lp.height = target.getHeight();
+            lp.height = targetHeight;
             thumb.setLayoutParams(lp);
         }
     }
@@ -2124,7 +2259,7 @@ public final class SettingsActivity extends Activity {
     private void animateThemeText(TextView[] items, int selected) {
         for (int i = 0; i < items.length; i++) {
             final TextView item = items[i];
-            int target = i == selected ? ui.bg : ui.textSecondary;
+            int target = i == selected ? ui.onAccent : ui.textSecondary;
             android.animation.ValueAnimator color = android.animation.ValueAnimator.ofArgb(
                     item.getCurrentTextColor(), target);
             color.setDuration(130);
@@ -2159,6 +2294,19 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
         ui.choose(getString(R.string.settings_refresh), labels, current.ordinal(), which -> {
             modes[which].save(this);
+            render();
+        });
+    }
+
+    private void chooseRenderMode(boolean performance) {
+        String[] labels = {
+                getString(R.string.settings_render_mode_quality),
+                getString(R.string.settings_render_mode_performance)
+        };
+        ui.choose(getString(R.string.settings_render_mode), labels, performance ? 1 : 0, which -> {
+            boolean next = which == 1;
+            if (next == performance) return;
+            Device.setPerformanceRendering(this, next);
             render();
         });
     }
@@ -2222,7 +2370,7 @@ public final class SettingsActivity extends Activity {
         edit.setBackground(fieldBg);
         edit.setOnFocusChangeListener((v, focused) -> fieldBg.setStroke(
                 Math.max(1, dp(1)), focused ? accent : ui.line));
-        edit.setPadding(dp(14), 0, dp(14), 0);
+        edit.setPadding(dp(14), dp(8), dp(14), dp(8));
         edit.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
                 | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -2233,7 +2381,8 @@ public final class SettingsActivity extends Activity {
             edit.setText(current);
             edit.setSelection(current.length());
         }
-        inputRow.addView(edit, new LinearLayout.LayoutParams(0, dp(50), 1f));
+        edit.setMinimumHeight(dp(50));
+        inputRow.addView(edit, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         Button random = new Button(this);
         random.setAllCaps(false);
@@ -2243,9 +2392,9 @@ public final class SettingsActivity extends Activity {
         random.setTextColor(accent);
         random.setMinWidth(0);
         random.setMinimumWidth(0);
-        random.setMinHeight(0);
-        random.setMinimumHeight(0);
-        random.setPadding(dp(12), 0, dp(12), 0);
+        random.setMinHeight(dp(50));
+        random.setMinimumHeight(dp(50));
+        random.setPadding(dp(12), dp(8), dp(12), dp(8));
         random.setGravity(Gravity.CENTER);
         random.setStateListAnimator(null);
         GradientDrawable randomBg = new GradientDrawable();
@@ -2260,7 +2409,7 @@ public final class SettingsActivity extends Activity {
             edit.setSelection(generated.length());
         });
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(50));
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         rlp.leftMargin = dp(10);
         inputRow.addView(random, rlp);
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
@@ -2348,7 +2497,7 @@ public final class SettingsActivity extends Activity {
         shuttingDown = true;
         LocationLink.stop(this);
         new Thread(() -> {
-            Kernel.shutdownAll();
+            Kernel.shutdownAll(this);
             runOnUiThread(() -> {
                 MainActivity.closeTask();
                 if (!isFinishing() && !isDestroyed()) finishAndRemoveTask();
@@ -2372,7 +2521,8 @@ public final class SettingsActivity extends Activity {
         }
         Dialogs.builder(this)
                 .setTitle(getString(R.string.settings_device_switch, d.name))
-                .setMessage(getString(R.string.settings_device_switch_detail, Device.current(this).name))
+                .setMessage(Kernel.companionRunning(this) ? getString(R.string.companion_switch)
+                        : getString(R.string.settings_device_switch_detail, Device.current(this).name))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
                     final android.content.Context app = getApplicationContext();
@@ -2851,7 +3001,7 @@ public final class SettingsActivity extends Activity {
             pill.setSingleLine(true);
             pill.setTextSize(11);
             pill.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            pill.setTextColor(active ? Color.BLACK : GREY);
+            pill.setTextColor(active ? ui.onAccent : GREY);
             pill.setPadding(dp(7), dp(4), dp(7), dp(4));
             if (active) {
                 GradientDrawable pillBg = new GradientDrawable();
@@ -3589,6 +3739,183 @@ public final class SettingsActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 31)
             s.append("- Child process limit: ").append(Setup.phantomSummary(c)).append('\n');
         return s.toString();
+    }
+
+    // ---- memory page ----
+
+    private void memory() {
+        memoryActive = true;
+        title.setText(R.string.settings_memory);
+        paragraph(getString(R.string.settings_memory_note));
+
+        LinearLayout g = group(null);
+        memoryRefreshDetail = row(g, getString(R.string.memory_refresh),
+                getString(R.string.memory_refresh_detail), v -> refreshMemory());
+
+        g = group(getString(R.string.memory_section_system));
+        String reading = getString(R.string.memory_reading);
+        memoryTotalDetail = row(g, getString(R.string.memory_total), reading, null);
+        memoryAvailableDetail = row(g, getString(R.string.memory_available), reading, null);
+        memoryUsedDetail = row(g, getString(R.string.memory_used), reading, null);
+        memorySwapDetail = row(g, getString(R.string.memory_swap), reading, null);
+        memoryIonDetail = row(g, getString(R.string.memory_ion), reading, null);
+
+        g = group(getString(R.string.memory_section_macos));
+        memoryMacGuestDetail = row(g, getString(R.string.memory_mac_guest), reading, null);
+        memoryMacGpuDetail = row(g, getString(R.string.memory_mac_gpu), reading, null);
+        memoryMacAppDetail = row(g, getString(R.string.memory_mac_app), reading, null);
+        memoryMacTotalDetail = row(g, getString(R.string.memory_mac_total), reading, null);
+
+        memoryTopGroup = group(getString(R.string.memory_section_top));
+        ui.row(memoryTopGroup, reading, null, null);
+
+        g = group(getString(R.string.memory_section_gpu));
+        memoryGpuFrameDetail = row(g, getString(R.string.memory_gpu_frame), reading, null);
+        memoryGpuDisplayDetail = row(g, getString(R.string.memory_gpu_display), reading, null);
+        memoryGpuCacheDetail = row(g, getString(R.string.memory_gpu_cache), reading, null);
+
+        startMemoryUpdates();
+    }
+
+    private void startMemoryUpdates() {
+        memoryActive = true;
+        if (memoryTick == null) {
+            memoryTick = new Runnable() {
+                @Override
+                public void run() {
+                    if (!memoryActive || isFinishing() || isDestroyed()) return;
+                    refreshMemory();
+                    memoryHandler.postDelayed(this, 2000);
+                }
+            };
+        }
+        memoryHandler.removeCallbacks(memoryTick);
+        memoryHandler.postDelayed(memoryTick, 2000);
+        refreshMemory();
+    }
+
+    private void refreshMemory() {
+        if (memoryRefreshing) return;
+        memoryRefreshing = true;
+        final android.content.Context context = getApplicationContext();
+        new Thread(() -> {
+            MemoryStats stats = MemoryStats.collect(context.getFilesDir());
+            runOnUiThread(() -> {
+                memoryRefreshing = false;
+                if (memoryActive && !isFinishing() && !isDestroyed()) applyMemory(stats);
+            });
+        }, "xpple-memory").start();
+    }
+
+    private void applyMemory(MemoryStats s) {
+        if (memoryRefreshDetail == null) return;
+        String stamp = android.text.format.DateFormat.format(
+                "HH:mm:ss", System.currentTimeMillis()).toString();
+        memoryRefreshDetail.setText(stamp + " · " + getString(R.string.memory_refresh_detail));
+        String na = getString(R.string.memory_value_na);
+
+        if (s.memTotalKb > 0) {
+            memoryTotalDetail.setText(formatSize(s.memTotalKb));
+            if (s.memAvailableKb >= 0) {
+                long avail = Math.min(s.memTotalKb, s.memAvailableKb);
+                long used = Math.max(0, s.memTotalKb - avail);
+                memoryAvailableDetail.setText(getString(R.string.memory_percent_value,
+                        formatSize(avail), 100.0 * avail / s.memTotalKb));
+                memoryUsedDetail.setText(getString(R.string.memory_percent_value,
+                        formatSize(used), 100.0 * used / s.memTotalKb));
+            } else {
+                memoryAvailableDetail.setText(na);
+                memoryUsedDetail.setText(na);
+            }
+        } else {
+            memoryTotalDetail.setText(na);
+            memoryAvailableDetail.setText(na);
+            memoryUsedDetail.setText(na);
+        }
+
+        if (s.swapTotalKb > 0) {
+            long swapUsed = Math.max(0, s.swapTotalKb - Math.max(0, s.swapFreeKb));
+            memorySwapDetail.setText(getString(R.string.memory_swap_value,
+                    formatSize(swapUsed), formatSize(s.swapTotalKb),
+                    s.zramComprKb >= 0 ? formatSize(s.zramComprKb) : na));
+        } else {
+            memorySwapDetail.setText(na);
+        }
+
+        if (s.ionUsedKb >= 0 || s.ionCacheKb >= 0 || s.gpuTotalUsedKb >= 0) {
+            memoryIonDetail.setText(getString(R.string.memory_ion_value,
+                    s.ionUsedKb >= 0 ? formatSize(s.ionUsedKb) : na,
+                    s.ionCacheKb >= 0 ? formatSize(s.ionCacheKb) : na,
+                    s.gpuTotalUsedKb >= 0 ? formatSize(s.gpuTotalUsedKb) : na));
+        } else {
+            memoryIonDetail.setText(na);
+        }
+
+        if (s.guestCount > 0) {
+            memoryMacGuestDetail.setText(getString(R.string.memory_guest_value,
+                    s.guestCount, formatSize(s.guestPssKb), formatSize(s.guestSwapKb)));
+        } else {
+            memoryMacGuestDetail.setText(getString(R.string.memory_mac_none));
+        }
+        if (s.gpuHostPssKb > 0 || s.gpuHostSwapKb > 0) {
+            memoryMacGpuDetail.setText(getString(R.string.memory_pss_swap_value,
+                    formatSize(s.gpuHostPssKb), formatSize(s.gpuHostSwapKb)));
+        } else {
+            memoryMacGpuDetail.setText(na);
+        }
+        memoryMacAppDetail.setText(getString(R.string.memory_pss_swap_value,
+                formatSize(s.appPssKb), formatSize(s.appSwapKb)));
+        long totalPss = s.guestPssKb + s.gpuHostPssKb + s.appPssKb;
+        long totalSwap = s.guestSwapKb + s.gpuHostSwapKb + s.appSwapKb;
+        memoryMacTotalDetail.setText(getString(R.string.memory_mac_total_value,
+                formatSize(totalPss), formatSize(totalPss + totalSwap),
+                s.memTotalKb > 0 ? 100.0 * totalPss / s.memTotalKb : 0.0));
+
+        renderMemoryTop(s.top);
+
+        if (!s.gpuLogFound) {
+            memoryGpuFrameDetail.setText(getString(R.string.memory_gpu_log_missing));
+            memoryGpuDisplayDetail.setText(na);
+            memoryGpuCacheDetail.setText(na);
+        } else {
+            memoryGpuFrameDetail.setText(s.gpuFrameFound
+                    ? getString(R.string.memory_gpu_frame_value,
+                            s.gpuFrames, s.gpuSeconds, s.gpuMedianMs, s.gpuLongestMs)
+                    : na);
+            memoryGpuDisplayDetail.setText(s.gpuDisplayFound
+                    ? getString(R.string.memory_gpu_display_value,
+                            s.gpuDisplayFrames, s.gpuDisplaySeconds, s.gpuPresents, s.gpuDropped)
+                    : na);
+            if (s.rtPoolMaxBytes >= 0 || s.textureHeldMaxBytes >= 0) {
+                memoryGpuCacheDetail.setText(getString(R.string.memory_gpu_cache_value,
+                        s.rtPoolMaxBytes >= 0 ? formatSize(s.rtPoolMaxBytes / 1024) : na,
+                        s.textureHeldMaxBytes >= 0 ? formatSize(s.textureHeldMaxBytes / 1024) : na));
+            } else {
+                memoryGpuCacheDetail.setText(na);
+            }
+        }
+    }
+
+    private void renderMemoryTop(List<MemoryStats.ProcessMemory> top) {
+        if (memoryTopGroup == null) return;
+        memoryTopGroup.removeAllViews();
+        if (top.isEmpty()) {
+            ui.row(memoryTopGroup, getString(R.string.memory_mac_none), null, null);
+        } else {
+            for (MemoryStats.ProcessMemory p : top) {
+                ui.row(memoryTopGroup, p.name, getString(R.string.memory_top_detail,
+                        formatSize(p.pssKb), formatSize(p.swapPssKb), p.pid), null);
+            }
+        }
+        ui.updateGroupShapes(memoryTopGroup);
+    }
+
+    private String formatSize(long kb) {
+        if (kb < 0) return getString(R.string.memory_value_na);
+        if (kb >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.2f GB", kb / (1024.0 * 1024.0));
+        }
+        return String.format(Locale.US, "%.0f MB", kb / 1024.0);
     }
 
     private String version() {

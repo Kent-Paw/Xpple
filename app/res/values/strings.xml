@@ -318,6 +318,9 @@
     <string name="settings_mac_resolution">Display resolution</string>
     <string name="settings_mac_resolution_auto_detail">Auto (%1$s)</string>
     <string name="settings_mac_resolution_desktop_override">Overridden by Desktop on a computer</string>
+    <string name="settings_mac_orientation">Display orientation</string>
+    <string name="settings_mac_orientation_landscape">Landscape</string>
+    <string name="settings_mac_orientation_portrait">Portrait</string>
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>
@@ -442,4 +445,50 @@
     <string name="settings_priv_status_shizuku_root">Active (Shizuku Root)</string>
     <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB)</string>
     <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
+
+    <!-- Memory status page -->
+    <string name="settings_memory">Memory</string>
+    <string name="settings_memory_detail">Live RAM, ZRAM, macOS and GPU memory status</string>
+    <string name="settings_memory_note">Live memory status, refreshed every 2 seconds. Tap “Last refreshed” to refresh now. PSS divides shared pages among their users; Swap is memory moved to ZRAM.</string>
+    <string name="memory_refresh">Last refreshed</string>
+    <string name="memory_refresh_detail">Every 2 s · tap to refresh now</string>
+    <string name="memory_reading">Reading…</string>
+    <string name="memory_value_na">—</string>
+    <string name="memory_section_system">System memory</string>
+    <string name="memory_total">Physical memory</string>
+    <string name="memory_available">Available (MemAvailable)</string>
+    <string name="memory_used">Used (Total − Available)</string>
+    <string name="memory_swap">ZRAM Swap</string>
+    <string name="memory_ion">ION / GPU memory</string>
+    <string name="memory_section_macos">macOS virtual machine</string>
+    <string name="memory_mac_guest">macOS guest</string>
+    <string name="memory_mac_gpu">GPU host (libgpuhost)</string>
+    <string name="memory_mac_app">Xpple app process</string>
+    <string name="memory_mac_total">macOS total</string>
+    <string name="memory_mac_none">No macOS guest processes detected</string>
+    <string name="memory_section_top">Top macOS processes</string>
+    <string name="memory_section_gpu">GPU rendering</string>
+    <string name="memory_gpu_frame">Frame time (latest window)</string>
+    <string name="memory_gpu_display">Frames to app (latest window)</string>
+    <string name="memory_gpu_cache">GPU cache peaks</string>
+    <string name="memory_gpu_log_missing">gpu-host.log not found</string>
+    <string name="memory_percent_value">%1$s (%2$.1f%%)</string>
+    <string name="memory_swap_value">Used %1$s / %2$s · ZRAM compressed %3$s</string>
+    <string name="memory_ion_value">ION used %1$s (cache %2$s) · GPU driver %3$s</string>
+    <string name="memory_guest_value">%1$d processes · PSS %2$s · Swap %3$s</string>
+    <string name="memory_pss_swap_value">PSS %1$s · Swap %2$s</string>
+    <string name="memory_top_detail">PSS %1$s · Swap %2$s · PID %3$d</string>
+    <string name="memory_mac_total_value">PSS %1$s · incl. swapped %2$s · %3$.1f%% of RAM</string>
+    <string name="memory_gpu_frame_value">%1$d frames / %2$.2f s · median %3$.1f ms · longest %4$.1f ms</string>
+    <string name="memory_gpu_display_value">%1$d frames / %2$.2f s · %3$d presents · %4$d dropped</string>
+    <string name="memory_gpu_cache_value">RT pool peak %1$s · texture held peak %2$s</string>
+
+    <!-- Guest render mode (Display and graphics) -->
+    <string name="settings_render_mode">Render mode</string>
+    <string name="settings_render_mode_summary">macOS guest: clarity 2x or performance 1x logical resolution</string>
+    <string name="settings_render_mode_quality">Clarity mode (2x)</string>
+    <string name="settings_render_mode_performance">Performance mode (1x)</string>
+    <string name="settings_render_mode_quality_detail">Clarity · 2x · guest %1$s</string>
+    <string name="settings_render_mode_performance_detail">Performance · 1x · guest %1$s</string>
+    <string name="settings_render_mode_help">For the macOS guest only. Clarity mode (default) renders at 2x, matching the physical panel pixels. Performance mode renders at 1x logical resolution (for example 1240×1124 on Find N5 instead of 2480×2248); PanelView then scales that picture up to the physical screen. Takes effect the next time macOS starts.</string>
 </resources>

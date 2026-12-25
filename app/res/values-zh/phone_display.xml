@@ -31,4 +31,6 @@
     <string name="pad_display_zoom">显示放大倍数</string>
     <string name="pad_display_zoom_note">大于 1.0× 时，iPadOS 会按倍率认为逻辑屏幕更小（形状不变），文字与图标随之放大。下次启动 iPad 生效。</string>
     <string name="phone_points_auto_cpu">自动 · 使用 CPU 渲染时为 %1$d 点（%2$s，2×）</string>
+    <string name="settings_lock_screen">锁屏</string>
+    <string name="settings_lock_screen_detail">离开 iDroid 或安卓屏幕熄灭时锁定 iOS，返回时唤醒到 iOS 自己的锁屏。上滑解锁。访客没有密码，这不提供保护；请依靠安卓的锁屏。开关后请重启 iOS。</string>
 </resources>

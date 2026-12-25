@@ -262,7 +262,11 @@ final class MacDesktop {
      * longer side (0 = Auto/2560). The short side is scaled with it to keep the aspect ratio.
      */
     static int[] resolveLocalGeometry(int maxWidthCap, int displayW, int displayH, int displayDpi) {
-        boolean portrait = displayH > displayW;
+        return resolveLocalGeometry(maxWidthCap, displayW, displayH, displayDpi, displayH > displayW);
+    }
+
+    /** Resolves {width, height, ppi} for the local macOS display, swapping width/height when portrait is true. */
+    static int[] resolveLocalGeometry(int maxWidthCap, int displayW, int displayH, int displayDpi, boolean portrait) {
         int w = Math.max(displayW, displayH);
         int h = Math.min(displayW, displayH);
         if (w < 1280 || h < 720) {
@@ -293,7 +297,20 @@ final class MacDesktop {
         if (cfg != null && cfg.enabled) {
             return resolveGeometry(cfg, displayW, displayH, displayDpi);
         }
-        return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi);
+        // Without an explicit orientation (the legacy 6-argument callers and tests), keep the
+        // monitor's own orientation: a portrait external panel stays portrait and a portrait
+        // built-in display gets a portrait panel.
+        return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi,
+                displayH > displayW);
+    }
+
+    static int[] resolvePanelGeometry(Config cfg, boolean externalDisplay, int localMaxWidthCap,
+                                      int displayW, int displayH, int displayDpi, boolean localPortrait) {
+        if (cfg != null && cfg.enabled) {
+            return resolveGeometry(cfg, displayW, displayH, displayDpi);
+        }
+        return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi,
+                !externalDisplay && localPortrait);
     }
 
     /**

@@ -20,8 +20,12 @@ func TestEnsureMacHomeDirs(t *testing.T) {
 		if err != nil || !st.IsDir() {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if st.Mode().Perm() != 0o755 {
-			t.Errorf("%s mode = %o, want 755", name, st.Mode().Perm())
+		want := os.FileMode(0o755)
+		if name == "Pictures" {
+			want = 0o700
+		}
+		if st.Mode().Perm() != want {
+			t.Errorf("%s mode = %o, want %o", name, st.Mode().Perm(), want)
 		}
 	}
 }

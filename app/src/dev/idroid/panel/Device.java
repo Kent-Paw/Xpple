@@ -219,6 +219,23 @@ enum Device {
         return new File(home, "root/sbin/launchd").exists();
     }
 
+    /**
+     * The build the installed root says it is (ProductBuildVersion in its SystemVersion.plist),
+     * which an imported or older root can have apart from {@link #build}; null when unknown.
+     */
+    String installedBuild(Context c) {
+        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
+        File plist = new File(home, "root/System/Library/CoreServices/SystemVersion.plist");
+        try {
+            String xml = new String(java.nio.file.Files.readAllBytes(plist.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("<key>ProductBuildVersion</key>\\s*<string>([^<]+)</string>").matcher(xml);
+            return m.find() ? m.group(1).trim() : null;
+        } catch (java.io.IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
     /** Resolve the same physical panel for the settings preview and both guest renderers. */
     static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
         android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);
@@ -233,8 +250,10 @@ enum Device {
                 && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) {
             navigation = navigationHeight(c, d, longSide);
         }
+        boolean immersive = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                .getBoolean(PhoneDisplay.IMMERSIVE, false);
         return new PhoneDisplay(points, quality, power != null && power.isPowerSaveMode(),
-                Math.min(w, h), longSide, navigation);
+                Math.min(w, h), longSide, navigation, immersive);
     }
 
     /** The persistent navigation bar in physical pixels, independent of transient visibility. */
@@ -264,6 +283,24 @@ enum Device {
      *  smaller logical screen of the same shape and pixel count, so its fonts and icons grow
      *  by that factor. */
     static final String PAD_DISPLAY_ZOOM = "pad_display_zoom";
+
+    /** macOS guest render mode: clarity renders at 2x (the native panel), performance renders at
+     *  1x logical resolution and lets PanelView scale the picture up to the physical screen.
+     *  iPadOS keeps its own fixed 2x panel. */
+    static final String RENDER_MODE = "render_mode";
+    static final String RENDER_QUALITY = "quality";
+    static final String RENDER_PERFORMANCE = "performance";
+
+    /** Whether the guest renders at 1x logical resolution (default: clarity, 2x). */
+    static boolean performanceRendering(Context c) {
+        return RENDER_PERFORMANCE.equals(c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getString(RENDER_MODE, RENDER_QUALITY));
+    }
+
+    static void setPerformanceRendering(Context c, boolean performance) {
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
+                .putString(RENDER_MODE, performance ? RENDER_PERFORMANCE : RENDER_QUALITY).apply();
+    }
 
     /** The chosen iPad display zoom in percent (100, 110, ..., 140); 100 when unset or bad. */
     static int padDisplayZoom(Context c) {
@@ -576,9 +613,17 @@ enum Device {
     static int[] macPanelGeometry(Context c) {
         android.view.Display external = ExternalDisplay.pickBootDisplay(c);
         int[] dm = external != null ? displayMetrics(c, external) : macLocalDisplayMetrics(c);
-        return MacDesktop.resolvePanelGeometry(
+        int[] g = MacDesktop.resolvePanelGeometry(
                 MacDesktopPrefs.load(c), external != null, MacResolutionCap.current(c).maxWidth,
                 dm[0], dm[1], dm[2]);
+        if (performanceRendering(c)) {
+            // 1x logical resolution: half the pixels at half the PPI, so macOS keeps the same
+            // logical desktop and PanelView scales the smaller picture up to the panel.
+            g[0] = Math.max(320, (g[0] / 2) & ~1);
+            g[1] = Math.max(320, (g[1] / 2) & ~1);
+            g[2] = Math.max(72, Math.round(g[2] / 2f));
+        }
+        return g;
     }
 
     /**
@@ -603,16 +648,21 @@ enum Device {
 
     /** The device the app is now. */
     static Device current(Context c) {
+        if (WatchActivity.companion) return WATCH;
         Device d = current;
         if (d != null) return d;
-        d = PHONE;
+        current = selected(c);
+        return current;
+    }
+
+    static Device selected(Context c) {
+        Device d = PHONE;
         try {
             String name = new String(Files.readAllBytes(choice(c).toPath()), StandardCharsets.UTF_8).trim();
             for (Device x : values()) if (x.model.equals(name)) d = x;
         } catch (IOException e) {
             // no choice made: the phone
         }
-        current = d;
         return d;
     }
 
