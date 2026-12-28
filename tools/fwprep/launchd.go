@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v41\n"
+const launchdPruneVersion = "p1-2-v42\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -159,7 +159,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.spotlightknowledged.updater",
 	"com.apple.parsecd",
 	"com.apple.triald",
-	"com.apple.fitcore",
 	"com.apple.fitcore.session",
 	"com.apple.activityawardsd",
 	"com.apple.activitysharingd",
@@ -384,7 +383,12 @@ var accountServiceLabels = []string{
 //	as it signs in to an Apple Account, for the two-factor step. With imagent disabled the
 //	lookup fails (#1627). iOS itself asks for one of its services soon after a boot, so it
 //	runs from then on (about 30 MB of its own).
+//	com.apple.fitcore: Fitness asks it (com.apple.seymour) at its start whether Fitness+ can be
+//	had here, and shows nothing until it knows: a query that fails is only logged, so without
+//	the daemon the app stays black. Nothing else asks for it: it starts when Fitness is opened
+//	(pruneLaunchdDocWith leaves out the service apsd would start it by at every boot).
 var launchdReenabledLabels = append([]string{
+	"com.apple.fitcore",
 	"com.apple.passd",
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
 	"com.apple.gamepolicyd",
@@ -697,8 +701,8 @@ func pruneLaunchdCache(root string) error {
 		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
 	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
-	// without them, whatever happens after this. (They are built for the phone's system.)
-	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch && !tv {
+	// without them, whatever happens after this.
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
 		ownJobs(root, lds)
 	}
 
@@ -709,7 +713,7 @@ func pruneLaunchdCache(root string) error {
 	if err := writeLaunchdCache(cachePath, out); err != nil {
 		return err
 	}
-	if !watch && !tv {
+	if !watch {
 		if st, err := os.Stat(cachePath); err == nil {
 			_ = writeFileAtomic(filepath.Join(xpcDir, ".launchd.own"), []byte(ownJobsStamp(root, st)))
 		}
@@ -746,6 +750,7 @@ var watchDisabledLabels = []string{
 	"com.apple.rapportd",
 	"com.apple.locationd",
 	"com.apple.passd",
+	"com.apple.fitcore",
 }
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
@@ -825,6 +830,13 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 			if label == "com.apple.spaceattributiond" {
 				delete(job, "_LimitLoadToDeviceTree")
 			}
+			// fitcored registers for pushes when it runs, and apsd wakes at every boot whoever
+			// has registered: opened once, Fitness would leave a daemon that starts with iOS
+			// from then on. Without the service for it ApplePushService says so in the log and
+			// keeps no registration beyond the process.
+			if services, ok := job["MachServices"].(map[string]any); ok && label == "com.apple.fitcore" {
+				delete(services, "com.apple.aps.seymour")
+			}
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {
@@ -835,12 +847,28 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 }
 
 // GuestFiles installs the bundled daemons in /usr/libexec before launchd starts.
+const daemonJobKey = "/System/Library/LaunchDaemons/dev.idroid.daemon.plist"
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
 const duoPoseJobKey = "/System/Library/LaunchDaemons/dev.idroid.duopose.plist"
 const cellularJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+
+func daemonJob(takeDnssd bool) map[string]any {
+	job := map[string]any{
+		"Label":            "dev.idroid.daemon",
+		"ProgramArguments": []any{"/usr/libexec/idroid-daemon"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
+		"ProcessType":      "Background",
+	}
+	if takeDnssd {
+		job["MachServices"] = map[string]any{"com.apple.dnssd.service": true}
+	}
+	return job
+}
 
 func installerJob() map[string]any {
 	return map[string]any{
@@ -875,10 +903,12 @@ func cellularJob() map[string]any {
 	}
 }
 
-// Bump whenever installerJob, locationJob, the Duo pose job, cellularJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v2"
+// Bump whenever daemonJob, installerJob, locationJob, the Duo pose job, cellularJob, or the DNS job definition changes.
+const ownJobsStampVersion = "own-v5"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
+	_, daemonErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-daemon"))
+	_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
 	_, duoErr := os.Stat(filepath.Join(root, "usr/local/bin/duo-pose"))
@@ -887,16 +917,16 @@ func ownJobsStamp(root string, st os.FileInfo) string {
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t duo=%t cell=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dnsErr == nil, locErr == nil, duoErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s daemon=%t inst=%t dns=%t loc=%t duo=%t cell=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, daemonErr == nil, instErr == nil, dnsErr == nil, locErr == nil, duoErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
 func ensureOwnJobs(root string) error {
-	if isWatch(root) || isTV(root) {
-		return nil // iDroid's daemons are built for the phone's system
+	if isWatch(root) {
+		return nil // watchOS has no iDroid daemons
 	}
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
@@ -940,16 +970,77 @@ func ensureOwnJobs(root string) error {
 	return nil
 }
 
-// ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer always, the DNS
-// stand-in where its binary is (and mDNSResponder then gives up its service). Says whether
-// anything changed.
+// syncDuoPoseJob installs Xpple's iPhone Duo pose helper where the app has staged it.
+func syncDuoPoseJob(root string, lds map[string]any) bool {
+	_, err := os.Stat(filepath.Join(root, "usr/local/bin/duo-pose"))
+	if err == nil {
+		job := map[string]any{
+			"Label":            "dev.idroid.duopose",
+			"ProgramArguments": []any{"/usr/local/bin/duo-pose"},
+			"UserName":         "mobile",
+			"RunAtLoad":        true,
+			"POSIXSpawnType":   "Interactive",
+		}
+		changed := !reflect.DeepEqual(lds[duoPoseJobKey], job)
+		lds[duoPoseJobKey] = job
+		return changed
+	}
+	if os.IsNotExist(err) && lds[duoPoseJobKey] != nil {
+		delete(lds, duoPoseJobKey)
+		return true
+	}
+	return false
+}
+
+// ownJobs puts iDroid's jobs into a cache's LaunchDaemons. When the unified
+// /usr/libexec/idroid-daemon is staged (iOS, iPadOS, and tvOS), it replaces the
+// four legacy daemons (installd, dns, location, cellular) and takes over
+// com.apple.dnssd.service from mDNSResponder. Says whether anything changed.
 func ownJobs(root string, lds map[string]any) bool {
-	want := installerJob()
-	changed := !reflect.DeepEqual(lds[installerJobKey], want)
-	lds[installerJobKey] = want
+	changed := false
 	mdns, _ := lds[mdnsJobKey].(map[string]any)
 	services, _ := mdns["MachServices"].(map[string]any)
 	const service = "com.apple.dnssd.service"
+
+	if _, daemonErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-daemon")); daemonErr == nil {
+		takeDnssd := services != nil
+		want := daemonJob(takeDnssd)
+		if takeDnssd && services[service] != nil {
+			delete(services, service)
+			changed = true
+		}
+		if !reflect.DeepEqual(lds[daemonJobKey], want) {
+			lds[daemonJobKey] = want
+			changed = true
+		}
+		for _, legacy := range []string{installerJobKey, dnsJobKey, locationJobKey, cellularJobKey} {
+			if lds[legacy] != nil {
+				delete(lds, legacy)
+				changed = true
+			}
+		}
+		changed = syncDuoPoseJob(root, lds) || changed
+		return changed
+	}
+	if lds[daemonJobKey] != nil {
+		delete(lds, daemonJobKey)
+		if services != nil {
+			services[service] = true
+		}
+		changed = true
+	}
+
+	_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
+	if instErr == nil || !isTV(root) {
+		want := installerJob()
+		if !reflect.DeepEqual(lds[installerJobKey], want) {
+			changed = true
+		}
+		lds[installerJobKey] = want
+	} else if os.IsNotExist(instErr) && lds[installerJobKey] != nil {
+		delete(lds, installerJobKey)
+		changed = true
+	}
 	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	if err == nil && services != nil {
 		// Started with the system, not by its first DNS-SD request: libc's lookups reach
@@ -983,23 +1074,8 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, locationJobKey)
 		changed = true
 	}
-	// The iPhone Duo pose helper (duo-pose), where the app has put it: it runs from the
-	// start and keeps the guest pose in step with the queue file the app writes.
-	_, err = os.Stat(filepath.Join(root, "usr/local/bin/duo-pose"))
-	if err == nil {
-		job := map[string]any{
-			"Label":            "dev.idroid.duopose",
-			"ProgramArguments": []any{"/usr/local/bin/duo-pose"},
-			"UserName":         "mobile",
-			"RunAtLoad":        true,
-			"POSIXSpawnType":   "Interactive",
-		}
-		changed = changed || !reflect.DeepEqual(lds[duoPoseJobKey], job)
-		lds[duoPoseJobKey] = job
-	} else if os.IsNotExist(err) && lds[duoPoseJobKey] != nil {
-		delete(lds, duoPoseJobKey)
-		changed = true
-	}
+	// The iPhone Duo pose helper (duo-pose), where the app has put it.
+	changed = syncDuoPoseJob(root, lds) || changed
 	// The daemon that shows the phone's SIM cards (guest/cellular), while its setting is on.
 	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
 	if err == nil {
@@ -1051,7 +1127,8 @@ func jobCmd(args []string) (result error) {
 	if *lockscreen != "" && *lockscreen != "yes" && *lockscreen != "no" {
 		usage()
 	}
-	// The TV has no phone helpers, IPA migration or phone-specific cache updates.
+	// The TV has no phone helpers, IPA migration or phone-specific cache updates,
+	// but registers idroid-installd when GuestFiles has staged it.
 	if isTV(*root) {
 		clearSetAside(*root)
 		if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), false); err != nil {
@@ -1060,7 +1137,13 @@ func jobCmd(args []string) (result error) {
 		if err := pruneLaunchdCache(*root); err != nil {
 			return err
 		}
+		if err := ensureOwnJobs(*root); err != nil {
+			return err
+		}
 		// Best-effort recovery: a scan error must not block the remaining boot jobs.
+		if err := disableTVEnhanceDialogue(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot disable TV EnhanceDialogue DSP: %v\n", err)
+		}
 		if err := quarantineZeroedContainerDBs(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot check container databases: %v\n", err)
 		}
@@ -1078,9 +1161,6 @@ func jobCmd(args []string) (result error) {
 		if err := ensureMacHomeDirs(*root); err != nil {
 			return err
 		}
-		if err := ensureMacPictures(*root); err != nil {
-			return err
-		}
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
@@ -1096,8 +1176,8 @@ func jobCmd(args []string) (result error) {
 		if err := ensureMacDisplayOverride(*root); err != nil {
 			return err
 		}
-		if err := ensureMacPictures(*root); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare macOS Pictures directory: %v\n", err)
+		if err := ensureMacHomeDirectories(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare macOS home directories: %v\n", err)
 		}
 		if err := enableMacApps(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)
@@ -1108,6 +1188,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := refreshMacClickToShowDesktop(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot turn off click to show the desktop: %v\n", err)
+		}
+		if err := ensureMacLinearWindowServerSurfaces(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set the WindowServer surface default: %v\n", err)
 		}
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
@@ -1146,22 +1229,18 @@ func jobCmd(args []string) (result error) {
 	if err := seedWatchRestore(*root); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot initialize watch restore status: %v\n", err)
 	}
-	if !isWatch(*root) && (*islandFill != "" || *lockscreen != "") {
-		// One write for both keys, so neither sync undoes the other. An empty
-		// -lockscreen keeps the recovery behaviour (SBDontLockEver restored where an
-		// earlier build left the plist without it); an empty -island-fill leaves the
-		// Dynamic Island key as it is.
-		var err error
-		if *lockscreen != "" {
-			var fill *bool
-			if *islandFill != "" {
-				fill = boolPtr(*islandFill == "yes")
-			}
-			err = syncSpringBoardManagedPrefs(*root, true, *lockscreen == "yes", fill)
-		} else {
-			err = syncSpringBoardIslandFill(*root, *islandFill == "yes")
+	if !isWatch(*root) && !isTV(*root) {
+		// One write for SpringBoard managed preferences, so neither sync undoes the
+		// other. An empty -lockscreen with -island-fill keeps the recovery behaviour
+		// (SBDontLockEver restored where an earlier build left the plist without it);
+		// an empty -island-fill leaves the Dynamic Island key as it is. Always ensure
+		// SBDisableHomeButtonDoublePress so virtual Home presses do not wait 300 ms
+		// for a double-press timeout.
+		var fill *bool
+		if *islandFill != "" {
+			fill = boolPtr(*islandFill == "yes")
 		}
-		if err != nil {
+		if err := syncSpringBoardManagedPrefs(*root, *lockscreen != "", *lockscreen == "yes", fill, true); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set SpringBoard preferences: %v\n", err)
 		}
 	}
@@ -1230,9 +1309,13 @@ func jobCmd(args []string) (result error) {
 	if len(restored) > 0 {
 		if err := syncRestoredJobs(*root, restored); err != nil {
 			if phone {
-				return fmt.Errorf("restore optional firmware jobs: %w", err)
+				// CarPlay is on by default: without its jobs the rest of a boot's
+				// preparation still runs, and the app leaves CarPlay out of this one.
+				restoreErr := fmt.Errorf("restore optional firmware jobs: %w", err)
+				defer func() { result = errors.Join(restoreErr, result) }()
+			} else {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
 			}
-			fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
 		}
 	}
 	// After the cache is whole: a package's job must not keep the system's from being made.

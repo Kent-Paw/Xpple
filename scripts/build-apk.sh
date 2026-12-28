@@ -74,11 +74,14 @@ DEXDUMP=
 for cand in "$BT/dexdump" "$BT/dexdump.exe"; do
   if [ -f "$cand" ]; then DEXDUMP="$cand"; break; fi
 done
-if [ -n "$DEXDUMP" ] && "$DEXDUMP" "$O/dex/classes.dex" | grep -qE "Class descriptor.*Landroid/(net/wifi/IWifiManager|bluetooth/IBluetoothManager|app/IActivityManager)"; then
-  echo "build-apk.sh: compile-only hidden-api stub leaked into classes.dex" >&2
-  exit 1
-fi
-(cd "$O/dex" && zip -q -j ../base.apk classes.dex)
+# D8 can split a large app across classes.dex, classes2.dex, ... (native since API 21).
+for dex in "$O"/dex/classes*.dex; do
+  if [ -n "$DEXDUMP" ] && "$DEXDUMP" "$dex" | grep -qE "Class descriptor.*Landroid/(net/wifi/IWifiManager|bluetooth/IBluetoothManager|app/IActivityManager)"; then
+    echo "build-apk.sh: compile-only hidden-api stub leaked into ${dex##*/}" >&2
+    exit 1
+  fi
+done
+(cd "$O/dex" && zip -q -j ../base.apk classes*.dex)
 mkdir -p "$O/lib/arm64-v8a"
 cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # The display link's two native pieces: the app's library and the relay a host of another user
@@ -88,7 +91,10 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 "$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c app/jni/video.c \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
-(cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
+# The keyboard's taker (app/jni/keygrab.c), run as the shell user or root (KeyboardCapture.java).
+"$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidkeygrab.so" app/jni/keygrab.c
+(cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so \
+  lib/arm64-v8a/libidroidkeygrab.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
@@ -231,12 +237,13 @@ else
   echo "build-apk.sh: no build/guest-duo-pose/duo-pose"
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
+# GuestFiles installs the unified daemon, helper dylibs in /usr/libexec, and hooks in /usr/lib.
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient \
+for daemon in build/guest-daemon/idroid-daemon \
               build/camera/idroid-camera-zoom.dylib \
               build/guest-installer/idroid-map-snapshot.dylib build/guest-installer/idroid-sensors.dylib \
-              build/guest-installer/idroid-status-bar.dylib \
-              build/guest-dns/idroid-dns build/guest-location/idroid-location; do
+              build/guest-installer/idroid-airdrop.dylib \
+              build/guest-installer/idroid-status-bar.dylib; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
@@ -244,13 +251,24 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
-if [ -f build/guest-cellular/idroid-cellular ]; then
-  mkdir -p "$O/assets/cellular"
-  cp build/guest-cellular/idroid-cellular "$O/assets/cellular/"
-  (cd "$O" && zip -q -r base.apk assets/cellular)
+if [ -f build/guest-daemon/idroid-daemon-tvos ]; then
+  mkdir -p "$O/assets/daemons-tv"
+  cp build/guest-daemon/idroid-daemon-tvos "$O/assets/daemons-tv/idroid-daemon"
+  (cd "$O" && zip -q -r base.apk assets/daemons-tv)
 else
-  echo "build-apk.sh: no build/guest-cellular/idroid-cellular"
+  echo "build-apk.sh: no build/guest-daemon/idroid-daemon-tvos"
 fi
+for platform in ios tvos; do
+  if [ -f "build/guest-hooks/$platform/launchdhook-idroid.dylib" ] &&
+     [ -f "build/guest-hooks/$platform/SystemHook-idroid.dylib" ]; then
+    mkdir -p "$O/assets/hooks-$platform"
+    cp "build/guest-hooks/$platform/launchdhook-idroid.dylib" \
+       "build/guest-hooks/$platform/SystemHook-idroid.dylib" "$O/assets/hooks-$platform/"
+    (cd "$O" && zip -q -r base.apk "assets/hooks-$platform")
+  else
+    echo "build-apk.sh: no build/guest-hooks/$platform"
+  fi
+done
 clock=build/guest-stopwatch
 if [ -s "$clock/native-clock-phone/idroid-stopwatch.dylib" ] &&
    [ -s "$clock/native-clock-watch/idroid-stopwatch.dylib" ]; then
@@ -272,6 +290,11 @@ if [ -f build/guest-installer/idroid-mac-input ]; then
   cp build/guest-installer/idroid-mac-input "$O/assets/daemons-mac/"
 else
   echo "build-apk.sh: no build/guest-installer/idroid-mac-input"
+fi
+if [ -f build/guest-location/idroid-location-mac ]; then
+  cp build/guest-location/idroid-location-mac "$O/assets/daemons-mac/idroid-location"
+else
+  echo "build-apk.sh: no build/guest-location/idroid-location-mac"
 fi
 (cd "$O" && zip -q -r base.apk assets/daemons-mac)
 if [ -d build/guest-installer/share ]; then

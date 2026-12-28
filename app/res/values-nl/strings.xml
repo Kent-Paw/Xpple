@@ -4,6 +4,7 @@
     <string name="status_first_boot">iOS wordt voor de eerste keer gestart</string>
     <string name="status_first_boot_detail">Dit duurt ongeveer een minuut. Latere starts zijn sneller.</string>
     <string name="status_failed">iOS is niet gestart</string>
+    <string name="status_stopped">iOS is gestopt</string>
     <string name="status_failed_detail">Het logboek is files/ikernel.log</string>
     <string name="status_failed_phantom">Waarschijnlijk gestopt door de limiet van 32 onderliggende processen van Android. Hef deze op in Opties voor ontwikkelaars of met ADB.</string>
 
@@ -171,7 +172,7 @@
     <string name="share_failed">Kan iDroid Assistant niet laden</string>
     <string name="ipa_no_picker">Geen bestandskiezer beschikbaar.</string>
     <string name="ipa_invalid_selection">Kan selectie niet lezen. Kies een lokaal IPA-bestand.</string>
-    <string name="ipa_target">Installeren in iOS</string>
+    <string name="ipa_target">IPA installeren met iDroid</string>
     <string name="ipa_not_ipa">Selecteer een IPA- of TIPA-bestand: %1$s</string>
     <string name="ipa_not_zip">%1$s is geen IPA-bestand (geen ZIP-archief).</string>
     <string name="ipa_no_payload">%1$s bevat geen app (geen Payload-map).</string>
@@ -397,23 +398,24 @@
     <string name="running_channel">Systeem actief</string>
     <string name="running_title">iOS is actief</string>
     <string name="running_text">Blijft actief op de achtergrond zodat meldingen en timers doorgaan.</string>
-    <string name="settings_sileo">Sileo en rootless bootstrap</string>
-    <string name="settings_sileo_detail">Download en installeer Procursus CLI-tools, dpkg/apt en Sileo onder /var/jb</string>
-    <string name="settings_sileo_confirm">Sileo inschakelen?</string>
-    <string name="settings_sileo_enable">Inschakelen</string>
-    <string name="settings_sileo_warning">Alleen voor educatief gebruik. Sileo is standaard uitgeschakeld. Sileo en de Procursus-bootstrap maken geen deel uit van iDroid: inschakelen downloadt ze (ongeveer 23 MB) van hun projecten (github.com/Sileo en apt.procurs.us), onder hun eigen licenties, en de volgende start installeert ze. Opnieuw inschakelen gebruikt de bestaande omgeving zonder verwijderde pakketten te herstellen. Installeer alleen vertrouwde pakketten. Ze kunnen scripts uitvoeren en gastbestanden wijzigen.\n\nTweakinjectie vereist een aparte opt-in-schakelaar en een geïnstalleerde injector. Sileo uitschakelen behoudt geïnstalleerde pakketten en pictogrammen.</string>
-    <string name="settings_sileo_downloading">Sileo en de Procursus-bootstrap downloaden… %1$d%%</string>
-    <string name="settings_sileo_download_failed">Kan Sileo en de Procursus-bootstrap niet downloaden. Sileo blijft uitgeschakeld.\n\n%1$s</string>
+    <string name="settings_packages">Irisin en rootless bootstrap</string>
+    <string name="settings_packages_detail">Download en installeer Procursus CLI-tools, dpkg/apt en Irisin onder /var/jb</string>
+    <string name="settings_packages_confirm">Irisin inschakelen?</string>
+    <string name="settings_packages_enable">Inschakelen</string>
+    <string name="settings_packages_warning">Alleen voor educatief gebruik. Irisin is standaard uitgeschakeld. Irisin en de Procursus-bootstrap maken geen deel uit van iDroid: inschakelen downloadt ze (ongeveer 26 MB) van hun projecten (github.com/Lakr233 en apt.procurs.us), onder hun eigen licenties, en de volgende start installeert ze. Opnieuw inschakelen gebruikt de bestaande omgeving zonder verwijderde pakketten te herstellen. Installeer alleen vertrouwde pakketten. Ze kunnen scripts uitvoeren en gastbestanden wijzigen.\n\nTweakinjectie vereist een aparte opt-in-schakelaar en een geïnstalleerde injector. Irisin uitschakelen behoudt geïnstalleerde pakketten en pictogrammen.</string>
+    <string name="settings_packages_replace">De omgeving die een eerdere versie van iDroid heeft geïnstalleerd (Sileo) wordt verwijderd, met alle pakketten en hun instellingen.</string>
+    <string name="settings_packages_downloading">Irisin en de Procursus-bootstrap downloaden… %1$d%%</string>
+    <string name="settings_packages_download_failed">Kan Irisin en de Procursus-bootstrap niet downloaden. Irisin blijft uitgeschakeld.\n\n%1$s</string>
     <string name="settings_tweaks">Tweakinjectie inschakelen</string>
     <string name="settings_tweaks_detail">Laad geïnstalleerde tweaks bij de volgende start in SpringBoard, gast-apps en de systeemdaemons die ze noemen</string>
     <string name="settings_tweaks_confirm">Tweakinjectie inschakelen?</string>
     <string name="settings_tweaks_enable">Injectie inschakelen</string>
-    <string name="settings_tweaks_warning">Standaard uitgeschakeld. Deze instelling wordt van kracht bij de volgende start en laadt alleen tweaks als een compatibele injector en tweaks zijn geïnstalleerd. Tweaks draaien binnen SpringBoard, gast-apps en de systeemdaemons die ze noemen. Ze kunnen gastgegevens lezen of wijzigen, crashes veroorzaken of voorkomen dat het gastsysteem start. Installeer alleen tweaks die je vertrouwt en die deze iOS-versie ondersteunen.\n\nNa herhaalde SpringBoard-crashes probeert iDroid het zonder tweaks te starten en toont een melding voor veilige modus; dit herstelt mogelijk niet elke fout. Om te herstellen schakel je deze schakelaar uit, herstart je het gastsysteem en verwijder je de probleemtweak in Sileo. De schakelaar uitschakelen verwijdert geen pakketten en maakt hun wijzigingen niet ongedaan.</string>
+    <string name="settings_tweaks_warning">Standaard uitgeschakeld. Deze instelling wordt van kracht bij de volgende start en laadt alleen tweaks als een compatibele injector en tweaks zijn geïnstalleerd. Tweaks draaien binnen SpringBoard, gast-apps en de systeemdaemons die ze noemen. Ze kunnen gastgegevens lezen of wijzigen, crashes veroorzaken of voorkomen dat het gastsysteem start. Installeer alleen tweaks die je vertrouwt en die deze iOS-versie ondersteunen.\n\nNa herhaalde SpringBoard-crashes probeert iDroid het zonder tweaks te starten en toont een melding voor veilige modus; dit herstelt mogelijk niet elke fout. Om te herstellen schakel je deze schakelaar uit, herstart je het gastsysteem en verwijder je de probleemtweak in Irisin. De schakelaar uitschakelen verwijdert geen pakketten en maakt hun wijzigingen niet ongedaan.</string>
     <string name="safemode_channel">Meldingen voor veilige modus</string>
     <string name="safemode_title">Opgestart in veilige modus</string>
-    <string name="safemode_body_culprit">SpringBoard crashte herhaaldelijk met ingeschakelde tweaks, dus zijn tweaks tijdelijk uitgeschakeld.\n\nVerdachte tweak: %1$s\n\nOpen Sileo om deze tweak te verwijderen.</string>
-    <string name="safemode_body_loaded">SpringBoard crashte herhaaldelijk met ingeschakelde tweaks, dus zijn tweaks tijdelijk uitgeschakeld.\n\nGeladen tweaks: %1$s\n\nOpen Sileo om incompatibele tweaks te verwijderen.</string>
-    <string name="safemode_body_unknown">SpringBoard crashte herhaaldelijk met ingeschakelde tweaks, dus zijn tweaks tijdelijk uitgeschakeld.\n\nOpen Sileo om recent geïnstalleerde tweaks te verwijderen.</string>
+    <string name="safemode_body_culprit">SpringBoard crashte herhaaldelijk met ingeschakelde tweaks, dus zijn tweaks tijdelijk uitgeschakeld.\n\nVerdachte tweak: %1$s\n\nOpen Irisin om deze tweak te verwijderen.</string>
+    <string name="safemode_body_loaded">SpringBoard crashte herhaaldelijk met ingeschakelde tweaks, dus zijn tweaks tijdelijk uitgeschakeld.\n\nGeladen tweaks: %1$s\n\nOpen Irisin om incompatibele tweaks te verwijderen.</string>
+    <string name="safemode_body_unknown">SpringBoard crashte herhaaldelijk met ingeschakelde tweaks, dus zijn tweaks tijdelijk uitgeschakeld.\n\nOpen Irisin om recent geïnstalleerde tweaks te verwijderen.</string>
     <string name="settings_privilege">Geprivilegieerde bridge (Shizuku / Root)</string>
     <string name="settings_privilege_help">Optionele backend voor onbeperkt Wi-Fi-scannen en geprivilegieerde Wi-Fi-statusquery\'s via Shizuku of Direct Root. Standaard Android SDK-API\'s blijven actief wanneer uitgeschakeld of niet beschikbaar.</string>
     <string name="settings_priv_mode_off">Uit (standaard Android SDK)</string>
@@ -425,4 +427,10 @@
     <string name="settings_priv_status_shizuku_root">Actief (Shizuku Root)</string>
     <string name="settings_priv_status_shizuku_adb">Actief (Shizuku ADB)</string>
     <string name="settings_priv_status_waiting">%1$s · Tik om te verbinden of van modus te wisselen</string>
+    <string name="media_next">Volgende</string>
+    <string name="media_pause">Pauzeren</string>
+    <string name="media_play">Afspelen</string>
+    <string name="media_previous">Vorige</string>
+    <string name="settings_background_audio">Afspelen op achtergrond</string>
+    <string name="settings_background_audio_detail">iOS blijft afspelen nadat je iDroid verlaat of het scherm vergrendelt, met bediening in de melding en op je headset.</string>
 </resources>

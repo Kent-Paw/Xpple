@@ -26,6 +26,7 @@
 #include "log.h"
 #include "maps_reader.h"
 #include "path.h"
+#include "proc_stat_parse.h"
 #include "trap.h"
 #include "tcp_endpoints.h"
 #include "proc.h"
@@ -46,40 +47,13 @@ const char* exe_name(const char* path) {
   return s ? s + 1 : path;
 }
 
+void copy_comm(uint8_t* dst, size_t cap, const char* src) {
+  size_t len = strnlen(src, cap - 1);
+  memcpy(dst, src, len);
+  dst[len] = '\0';
+}
+
 time_t g_start = time(nullptr);
-
-bool next_stat_tok(const char*& p, const char* e, const char** s_out, const char** e_out) {
-  while (p < e && (*p == ' ' || *p == '\t')) ++p;
-  if (p >= e || *p == '\n' || *p == '\r') return false;
-  *s_out = p;
-  while (p < e && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
-  *e_out = p;
-  return true;
-}
-
-bool parse_u64_tok(const char* s, const char* e, uint64_t* out) {
-  if (s >= e) return false;
-  uint64_t v = 0;
-  for (; s < e; ++s) {
-    if (*s < '0' || *s > '9') return false;
-    v = v * 10 + static_cast<uint64_t>(*s - '0');
-  }
-  *out = v;
-  return true;
-}
-
-bool parse_i64_tok(const char* s, const char* e, int64_t* out) {
-  if (s >= e) return false;
-  bool neg = false;
-  if (*s == '-') {
-    neg = true;
-    ++s;
-  }
-  uint64_t v = 0;
-  if (!parse_u64_tok(s, e, &v)) return false;
-  *out = neg ? -static_cast<int64_t>(v) : static_cast<int64_t>(v);
-  return true;
-}
 
 }  // namespace
 
@@ -108,30 +82,30 @@ void task_counters(int hp, uint8_t (&b)[96], bool want_vsize) {
   const char* lim = line + nr;
   for (int field = 3; field <= 24; ++field) {
     const char *ts = nullptr, *te = nullptr;
-    if (!next_stat_tok(p, lim, &ts, &te)) return;
+    if (!proc_stat::next_stat_tok(p, lim, &ts, &te)) return;
     switch (field) {
-      case 10: if (!parse_u64_tok(ts, te, &minor)) return; break;
-      case 12: if (!parse_u64_tok(ts, te, &major)) return; break;
-      case 14: if (!parse_u64_tok(ts, te, &user)) return; break;
-      case 15: if (!parse_u64_tok(ts, te, &system)) return; break;
+      case 10: if (!proc_stat::parse_u64_tok(ts, te, &minor)) return; break;
+      case 12: if (!proc_stat::parse_u64_tok(ts, te, &major)) return; break;
+      case 14: if (!proc_stat::parse_u64_tok(ts, te, &user)) return; break;
+      case 15: if (!proc_stat::parse_u64_tok(ts, te, &system)) return; break;
       case 20: {
         int64_t t = 0;
-        if (!parse_i64_tok(ts, te, &t)) return;
-        threads = static_cast<int>(t);
+        if (!proc_stat::parse_i64_tok(ts, te, &t)) return;
+        threads = proc_stat::clamp_thread_count(t);
         break;
       }
-      case 23: if (!parse_u64_tok(ts, te, &size)) return; break;
-      case 24: if (!parse_i64_tok(ts, te, &pages)) return; break;
+      case 23: if (!proc_stat::parse_u64_tok(ts, te, &size)) return; break;
+      case 24: if (!proc_stat::parse_i64_tok(ts, te, &pages)) return; break;
       default: break;
     }
   }
-  if (pages < 0) pages = 0;
-  if (threads < 0) threads = 0;
   const uint64_t hz = static_cast<uint64_t>(clk_tck);
   const uint64_t freq = commpage::frequency();
-  uint64_t rsz = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+  uint64_t rsz = proc_stat::pages_to_bytes(pages, static_cast<uint64_t>(page_size));
   uint64_t gv = want_vsize ? proc::guest_vsize(hp) : 0;
-  uint64_t values[] = {gv ? gv : rsz, rsz, user * freq / hz, system * freq / hz};
+  uint64_t values[] = {gv ? gv : rsz, rsz,
+                       proc_stat::ticks_to_counter(user, freq, hz),
+                       proc_stat::ticks_to_counter(system, freq, hz)};
   memcpy(b, values, sizeof values);
   uint32_t faults[] = {static_cast<uint32_t>(minor + major), static_cast<uint32_t>(major)};
   memcpy(b + 52, faults, sizeof faults);
@@ -281,8 +255,48 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a) {
   return proc_info(c, b);
 }
 
+// Ends a process for its launchd (libproc's proc_terminate): XNU chooses SIGKILL for a
+// tracked, clean process and SIGTERM otherwise, sends the signal, and returns it as
+// proc_info's result. Here it is SIGKILL for every process, as launchd expects for the
+// prelogin jobs (proc::terminate_process).
+static Sys terminate(int32_t pid) {
+  if (pid == proc::self_pid()) return Sys::fail(d::EPERM_);
+  // XNU finds the process before checking whether the caller may signal it.
+  if (proc::host_pid_of(pid) <= 0) return Sys::fail(d::ESRCH_);
+  if (!proc::may_signal(pid, 9 /* SIGKILL */)) return Sys::fail(d::EPERM_);
+  if (int error = proc::terminate_process(pid)) return Sys::fail(error);
+  return Sys::ok(SIGKILL);
+}
+
+// The calls that name their process by audit token (libproc's proc_signal_with_audittoken,
+// proc_terminate_with_audittoken, proc_signal_delegate and proc_terminate_delegate). The buffer
+// is the target's token; of a delegate call, the token of the process that asked for the signal
+// and then the target's. launchd ends a job it unloads or boots out with such a call.
+static Sys signal_by_token(Ctx& c, int call, int sig, uint64_t buf, uint64_t cap) {
+  using Token = uint32_t[8];  // audit_token_t: [5] is the pid, [7] its idversion
+  const bool delegate = call == 0x13 || call == 0x14;
+  const bool ends = call == 0x12 || call == 0x14;
+  char value[16];
+  if (delegate && !entitlement(g_exe_path, "com.apple.private.delegate-signals", value, sizeof value))
+    return Sys::fail(d::EPERM_);
+  const size_t count = delegate ? 2 : 1;
+  Token tokens[2];
+  if (!buf || cap != count * sizeof(Token)) return Sys::fail(d::EINVAL_);
+  if (!copy_in(tokens, buf, count * sizeof(Token))) return Sys::fail(d::EFAULT_);
+  if (!ends && (sig <= 0 || sig >= 32)) return Sys::fail(d::EINVAL_);
+  // Every process has idversion 1 here, as in the tokens Mach messages carry.
+  for (size_t i = 0; i < count; ++i)
+    if (static_cast<int32_t>(tokens[i][5]) <= 0 || tokens[i][7] != 1 ||
+        proc::host_pid_of(static_cast<int32_t>(tokens[i][5])) <= 0)
+      return Sys::fail(d::ESRCH_);
+  const uint32_t pid = tokens[count - 1][5];
+  if (ends) return terminate(static_cast<int32_t>(pid));
+  const uint64_t k[3] = {pid, static_cast<uint64_t>(sig), 1};
+  return proc::kill(c, k);
+}
+
 // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
-Sys proc_info(Ctx&, const uint64_t* a) {
+Sys proc_info(Ctx& c, const uint64_t* a) {
   int call = static_cast<int>(a[0]);
   int pid = static_cast<int>(a[1]);
   int flavor = static_cast<int>(a[2]);
@@ -331,13 +345,14 @@ Sys proc_info(Ctx&, const uint64_t* a) {
                           static_cast<uint32_t>(target_ppid), cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid,
                           cr.svgid};
         memcpy(b, v, 48);
-        strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
-        strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
+        copy_comm(b + 48, 16, exe_name(target_path));
+        copy_comm(b + 64, 32, exe_name(target_path));
         if (d::g_macos_ssv) {
           uint32_t nfiles = visible_fd_count(pid, caller);
           memcpy(b + 96, &nfiles, 4);
         }
-        uint32_t pgid = static_cast<uint32_t>(self);
+        int32_t target_pgid = proc::pgid_of(self);
+        uint32_t pgid = static_cast<uint32_t>(target_pgid > 0 ? target_pgid : self);
         memcpy(b + 100, &pgid, 4);
         // pbi_start_tvsec and pbi_start_tvusec: when the process started.
         int64_t sec;
@@ -412,7 +427,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           uint32_t v[4] = {static_cast<uint32_t>(self), static_cast<uint32_t>(target_ppid),
                            static_cast<uint32_t>(self), 2};
           memcpy(b, v, 16);
-          strncpy(reinterpret_cast<char*>(b + 16), exe_name(target_path), 16);
+          copy_comm(b + 16, 16, exe_name(target_path));
           uint32_t tail[7] = {0x10 /*LP64*/, cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid};
           memcpy(b + 32, tail, sizeof tail);
           return copy_out(buf, cap, b, sizeof b);
@@ -723,19 +738,14 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (fit && !idroid::trap::copy_out(buf, entries, fit)) return Sys::fail(d::EFAULT_);
       return Sys::ok(fit);
     }
-    case 7: {  // PROC_INFO_CALL_TERMINATE: libproc's proc_terminate
-      // XNU chooses SIGKILL for a tracked, clean process and SIGTERM otherwise, sends the
-      // signal, and returns it as proc_info's result. Here it is SIGKILL for every process,
-      // as launchd expects for the prelogin jobs (proc::terminate_process).
+    case 7:  // PROC_INFO_CALL_TERMINATE: libproc's proc_terminate
       if (pid <= 0) return Sys::fail(d::EINVAL_);
-      if (pid == caller) return Sys::fail(d::EPERM_);
-      // XNU finds the process before checking whether the caller may signal it.
-      if (proc::host_pid_of(pid) <= 0) return Sys::fail(d::ESRCH_);
-      if (!proc::may_signal(pid, 9 /* SIGKILL */)) return Sys::fail(d::EPERM_);
-      int error = proc::terminate_process(pid);
-      if (error) return Sys::fail(error);
-      return Sys::ok(SIGKILL);
-    }
+      return terminate(pid);
+    case 0x11:  // PROC_INFO_CALL_SIGNAL_AUDITTOKEN: flavor is the signal
+    case 0x12:  // PROC_INFO_CALL_TERMINATE_AUDITTOKEN
+    case 0x13:  // PROC_INFO_CALL_DELEGATE_SIGNAL: flavor is the signal
+    case 0x14:  // PROC_INFO_CALL_DELEGATE_TERMINATE
+      return signal_by_token(c, call, flavor, buf, cap);
     case 8:   // PROC_INFO_CALL_DIRTYCONTROL
       return proc::dirty_control(pid, flavor, static_cast<uint32_t>(a[3]));
     case 5:   // SETCONTROL

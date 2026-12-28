@@ -118,7 +118,9 @@ enum Op : uint32_t {
 
   // The calling process's thread in[0] (a host thread id) carries iOS's frames: the
   // compositor's render thread, or the main thread of a process spawned as an app. in[1] is 1
-  // for the first, the thread that gives the compositor's swaps, and 0 or absent for an app's.
+  // for the first, the thread that gives the compositor's swaps, 2 for a foreground app's
+  // main thread starting cold (admit to the guest hint session and request ADPF headroom at
+  // once; older hosts treat it as 0), and 0 or absent for any other app thread.
   // The host puts it under the frame's performance hint with the threads of its own that carry
   // the frame, the compositor's before the apps' where the hint takes fewer threads than there
   // are (gpu/host/frame_hint.hpp). kIOReturnBadArgument where the thread is not the caller's.
@@ -136,7 +138,18 @@ enum Op : uint32_t {
   // A CPU published surface in[0] while still writing it. Invalidate a clean
   // device copy only; this is not a lock or a request for the GPU's pixels.
   kSurfacePublish = 20,
+  // A fire-and-forget client call (same fields as kMethod, no reply packet). Only sent
+  // when the host advertised kOpenOneWay in kOpen's reply, on the client's dedicated
+  // ordered socket so it executes in strict FIFO order ahead of later client calls.
+  kMethodNoReply = 21,
+  // Upgrades an already-open/attached client connection to a shared-memory SPSC RPC ring
+  // (kernel/gpu_shm_rpc.h): replies with out[0] = ring mapping bytes and SCM_RIGHTS memfd,
+  // then serves kMethod / kMethodNoReply records from that mapping while keeping the socket
+  // open for peer-disconnect detection. Only sent when kOpen advertised kOpenShmRpc.
+  kAttachShmRpc = 22,
 };
+inline constexpr uint64_t kOpenOneWay = 1u;
+inline constexpr uint64_t kOpenShmRpc = 2u;
 inline constexpr unsigned kSurfacePolling = 1u;
 inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
 inline constexpr unsigned kShownMax = (kScalars - 1) / 3;
@@ -216,8 +229,13 @@ struct Reply {
   uint32_t reserved;
   uint64_t client;
   uint64_t key;
-  // A block of the region the client now holds, to map at its window's base + the offset;
-  // a size of 0 is none.
+  // A block to map into the guest process; a size of 0 is none.
+  // - For region-backed calls (Alloc, SurfaceBlock): region offset in the client's kOpen region fd,
+  //   mapped at g_window + map_offset.
+  // - For Shared pool takes (kMethod, selector kRgfxAccelMethodPoolTake = 16): byte offset inside
+  //   the dma-buf fd passed via SCM_RIGHTS on that reply, mapped into a fresh guest VA (returned
+  //   to the guest in out[0]). The guest returns the block via kRgfxAccelMethodPoolGive = 17 after
+  //   ikernel unmaps it.
   uint64_t map_offset;
   uint64_t map_size;
   uint64_t out[kScalars];

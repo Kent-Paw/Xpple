@@ -20,6 +20,7 @@
 
 #include "commpage.h"
 #include "log.h"
+#include "pthread_cancel.h"
 
 namespace idroid::shm {
 namespace {
@@ -187,6 +188,7 @@ inline uint64_t ticks() {
   asm volatile("mrs %0, cntvct_el0" : "=r"(t));
   return t;
 }
+// The first call measures for 20 ms (kernel/counter.cpp): init() makes it, before anything forks.
 inline uint64_t tick_rate() { return commpage::host_frequency(); }
 
 // Does the thread that had id `tid` at time `seen` (boot_ticks) still run, in any process?
@@ -235,15 +237,14 @@ void Lock::lock() {
       // Short spin for uncontended-microsecond critical sections; sleep quickly if the
       // holder is preempted or doing heavier work.
       looked = true;
-      static const uint64_t kLimit = [] {
-        uint64_t l = tick_rate() * kLookUs / 1000000;
-        return l ? l : 1;
-      }();
+      // Not a function-local static: a child forked while another thread sets one up waits for ever
+      // for that thread, which it does not have.
+      const uint64_t limit = tick_rate() * kLookUs / 1000000;
       uint64_t t0 = ticks();
       do {
         asm volatile("yield");
         v = s_.load(std::memory_order_relaxed);
-      } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
+      } while ((v & kTid) != 0 && ticks() - t0 < limit);
       continue;
     }
     if (!(v & kWaiters)) {
@@ -368,7 +369,10 @@ bool wait_raw(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, boo
     ts = {static_cast<time_t>(timeout_ns / 1000000000), static_cast<long>(timeout_ns % 1000000000)};
     tp = &ts;
   }
-  long r = syscall(SYS_futex, w, FUTEX_WAIT, expect, tp, nullptr, 0);
+  long r = pthread_cancel::use_cancel_syscall()
+               ? pthread_cancel::raw_or_cancel(SYS_futex, reinterpret_cast<long>(w), FUTEX_WAIT,
+                                               static_cast<long>(expect), reinterpret_cast<long>(tp), 0, 0)
+               : syscall(SYS_futex, w, FUTEX_WAIT, expect, tp, nullptr, 0);
   if (interrupted) *interrupted = r < 0 && errno == EINTR;
   return !(r < 0 && errno == ETIMEDOUT);
 }
@@ -414,11 +418,11 @@ bool spin_for_change(SpinSite site, uint32_t key, std::atomic<uint32_t>* w, uint
   SpinSlot& slot = t_spin[(key * 0x9e3779b1u + static_cast<uint32_t>(site)) >> 29];
   if (slot.tag != tag) slot = {tag, {}};
   if (!slot.budget.watch()) return false;
-  static const uint64_t kRate = tick_rate();
+  const uint64_t rate = tick_rate();
   uint64_t limit_ns = cap * 1000ull;
   if (timeout_ns && *timeout_ns > 0 && static_cast<uint64_t>(*timeout_ns) < limit_ns)
     limit_ns = static_cast<uint64_t>(*timeout_ns);
-  const uint64_t limit = ns_to_ticks(limit_ns, kRate);
+  const uint64_t limit = ns_to_ticks(limit_ns, rate);
   const uint32_t signals = t_signals.load(std::memory_order_relaxed);
   const uint64_t t0 = ticks();
   uint64_t spent;
@@ -432,13 +436,14 @@ bool spin_for_change(SpinSite site, uint32_t key, std::atomic<uint32_t>* w, uint
   } while ((spent = ticks() - t0) < limit);
   slot.budget.watched(false);
   if (timeout_ns && *timeout_ns > 0) {
-    const uint64_t ns = ticks_to_ns(spent, kRate);
+    const uint64_t ns = ticks_to_ns(spent, rate);
     *timeout_ns = static_cast<uint64_t>(*timeout_ns) > ns ? *timeout_ns - static_cast<int64_t>(ns) : 0;
   }
   return false;
 }
 
 void init() {
+  tick_rate();
   // Arena reclamation follows host pages, independently of the guest granule.
   const long page = sysconf(_SC_PAGESIZE);
   if (page < 4096 || (page & (page - 1))) fatal("shared arena: bad host page size");

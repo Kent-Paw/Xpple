@@ -19,6 +19,7 @@
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
 //	fwprep ota OTA.aea DEST [DEVICETREE]                     an OTA update's System volume (ota.go)
 //	fwprep tv-graphics WATCH.bundle TV.bundle                the watch's Metal client as tvOS's (tvgraphics.go)
+//	fwprep tv-binary IOS.bin TV.bin                          an iOS binary retargeted for tvOS (tvgraphics.go)
 //	fwprep dmg IMAGE DEST                                    a disk image's volume, for the
 //	                                                         guest to mount (hfs.go)
 //	fwprep mac-apps HOME NAME.dmg                            expand Mac apps in Downloads
@@ -50,6 +51,8 @@ func main() {
 		err = otaCmd(os.Args[2:])
 	case "tv-graphics":
 		err = tvGraphicsCmd(os.Args[2:])
+	case "tv-binary":
+		err = tvBinaryCmd(os.Args[2:])
 	case "dmg":
 		err = dmgCmd(os.Args[2:])
 	case "mac-apps":
@@ -72,8 +75,8 @@ func main() {
 		err = localeCmd(os.Args[2:])
 	case "wifi":
 		err = wifiCmd(os.Args[2:])
-	case "sileo":
-		err = sileoCmd(os.Args[2:])
+	case "bootstrap":
+		err = bootstrapCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -90,6 +93,7 @@ func usage() {
        fwprep extract IMAGE DEST [PATH]
        fwprep ota OTA.aea DEST [DEVICETREE]
        fwprep tv-graphics WATCH.bundle TV.bundle
+       fwprep tv-binary IOS.bin TV.bin
        fwprep dmg IMAGE DEST
        fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
@@ -102,7 +106,7 @@ func usage() {
        fwprep job -root DIR [-packages] [-carplay] [-watch-companion] [-island-fill yes|no] [-lockscreen yes|no]
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]
-       fwprep sileo list
-       fwprep sileo tar DOWNLOADS > JB.tar`)
+       fwprep bootstrap list
+       fwprep bootstrap tar DOWNLOADS > JB.tar`)
 	os.Exit(2)
 }
