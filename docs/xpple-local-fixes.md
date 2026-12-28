@@ -23,7 +23,7 @@ Author: 老梁&AI
 - **原因排查**：两机同为 Adreno 830，但 OEM 驱动栈版本不同：红魔 OpenGL ES `V@0800.72`、Vulkan driverInfo 编译版本 `E031.47.18.49`（驱动日期 2026-02-12）；OPPO Find N5 OpenGL ES `V@0800.80.1`、编译版本 `E031.47.18.56`（驱动日期 2026-09-28）。目前确认换用 OPPO 驱动后花屏消失，具体驱动内部触发点未继续深挖。
 - **设备侧规避方案**（不改系统 `/vendor`、无需 root）：
   1. 从 OPPO Find N5 的 `/vendor/lib64` 复制 `vulkan.adreno.so`、`libgsl.so`、`libllvm-glnext.so`、`libadreno_utils.so`、`libllvm-qcom.so` 到红魔 app 私有目录 `/data/user/0/dev.idroid.panel/files/pad/gpu-oppo/`。
-  2. 在红魔的两份 `files/gpu-host.args`（`files/gpu-host.args` 与 `files/pad/gpu-host.args`）写入：
+  2. 在红魔的三份 `files/gpu-host.args`（`files/gpu-host.args`、`files/pad/gpu-host.args` 与 `files/mac/gpu-host.args`）写入：
      ```
      --driver
      /data/user/0/dev.idroid.panel/files/pad/gpu-oppo
@@ -33,4 +33,5 @@ Author: 老梁&AI
   3. 将两套固件的 `com.apple.IconsCache` 备份为 `com.apple.IconsCache.bak-before-oppo-driver`，重启应用让图标缓存重新生成。
   4. `gpu-host` 日志确认加载 `libidroid_vulkan: the driver .../gpu-oppo/vulkan.adreno.so`；子进程 `/proc/<pid>/maps` 确认加载了该目录下的 `vulkan.adreno.so`、`libgsl.so`、`libllvm-glnext.so`、`libadreno_utils.so`（系统 `/vendor/lib64` 的部分依赖库仍会被框架侧加载）。
 - **验证**：红魔上 iPhone 固件和 iPadOS（`files/device=iPad14,1`，iPad14,1 / 24B156）主屏图标均不再花屏，FaceTime、文件、提醒事项、地图、家庭、相机、App Store、图书、游戏、TV、设置等图标显示正常。
-- **限制与回退**：OPPO 驱动属于厂商闭源文件，不能提交到仓库或重新分发；跨 OEM/跨 Android 版本组合只作为红魔本机实验性规避，存在其他兼容性风险。需要恢复系统驱动时，删除两份 `gpu-host.args` 并重启应用即可；旧图标缓存备份可保留或恢复。
+- **macOS 同源问题**：红魔 macOS（MacBookAir10,1）使用系统驱动时，登录后 WindowServer 停止提交画面（`files/mac/gpu-host.log` 的 `reims-vgpu: passes over 60.0 s` 恒为 0，菜单栏时钟停在启动时间），表现为触摸无反应、触屏模拟鼠标点击无反应，手机旋转后 `idroid-mac-rotation` 请求已写入但 `idroid-mac-rotation-applied` 不更新，桌面不旋转且分辨率不变。给 `files/mac/gpu-host.args` 写入同样的 OPPO 驱动参数并重启后，桌面持续刷新；直接触摸模式（`mac_touch_mouse=false`）和触屏模拟鼠标模式（`mac_touch_mouse=true`）均可点击 Finder 等界面；强制切换横竖屏验证 `idroid-mac-rotation` 请求 0°/270° 能应用到 `idroid-mac-rotation-applied`，画面在 1216x2688 与 2688x1216 间切换并保持正向。因此这三个症状不是触摸/旋转代码失效，而是系统 Adreno 驱动导致 macOS WindowServer 停摆的下游表现；`files/mac/gpu-host.args` 应保留。
+- **限制与回退**：OPPO 驱动属于厂商闭源文件，不能提交到仓库或重新分发；跨 OEM/跨 Android 版本组合只作为红魔本机实验性规避，存在其他兼容性风险。需要恢复系统驱动时，删除三份 `gpu-host.args` 并重启应用即可；旧图标缓存备份可保留或恢复。
