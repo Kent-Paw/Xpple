@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Auto · entspricht dem Zielbildschirm (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Benutzerdefiniert · %1$s</string>
     <string name="mac_desktop_custom_title">Benutzerdefinierte Auflösung</string>
-    <string name="mac_desktop_custom_hint">Pixel im Querformat (Breite 640–3840, Höhe 480–2560, auf gerade Werte gerundet)</string>
+    <string name="mac_desktop_custom_hint">Pixel im Querformat (Breite 640–5120, Höhe 480–3840, auf gerade Werte gerundet)</string>
     <string name="mac_desktop_custom_width">Breite (px)</string>
     <string name="mac_desktop_custom_height">Höhe (px)</string>
 

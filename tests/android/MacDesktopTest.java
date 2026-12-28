@@ -169,6 +169,12 @@ public final class MacDesktopTest {
         check(customClamped[0] == MacDesktop.MAX_WIDTH && customClamped[1] == MacDesktop.MIN_HEIGHT,
                 "custom landscape clamping");
 
+        cfg.customWidth = 4500;
+        cfg.customHeight = 3000;
+        int[] customDisplay = MacDesktop.resolveGeometry(cfg, 0, 0, 0);
+        check(customDisplay[0] == 4500 && customDisplay[1] == 3000 && customDisplay[2] == 220,
+                "custom 4500x3000 display resolution accepted");
+
         // Install commands per host OS (macOS includes adb prerequisite)
         checkEq(MacDesktop.HostOs.MACOS.installCommand(),
                 "brew install scrcpy && brew install --cask android-platform-tools", "macOS install");

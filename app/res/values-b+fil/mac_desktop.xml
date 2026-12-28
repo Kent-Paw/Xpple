@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Auto · tumutugma sa target na display (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Custom · %1$s</string>
     <string name="mac_desktop_custom_title">Custom na resolution</string>
-    <string name="mac_desktop_custom_hint">Mga landscape pixel (lapad 640–3840, taas 480–2560, ni-round sa even na value)</string>
+    <string name="mac_desktop_custom_hint">Mga landscape pixel (lapad 640–5120, taas 480–3840, ni-round sa even na value)</string>
     <string name="mac_desktop_custom_width">Lapad (px)</string>
     <string name="mac_desktop_custom_height">Taas (px)</string>
 

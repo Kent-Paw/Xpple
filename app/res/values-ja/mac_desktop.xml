@@ -50,7 +50,7 @@
     <string name="mac_desktop_resolution_auto_detail">自動 · 出力先ディスプレイに合わせる（%1$s）</string>
     <string name="mac_desktop_resolution_custom_detail">カスタム · %1$s</string>
     <string name="mac_desktop_custom_title">カスタム解像度</string>
-    <string name="mac_desktop_custom_hint">横向きピクセル（幅 640–3840、高さ 480–2560、偶数に丸められます）</string>
+    <string name="mac_desktop_custom_hint">横向きピクセル（幅 640–5120、高さ 480–3840、偶数に丸められます）</string>
     <string name="mac_desktop_custom_width">幅（px）</string>
     <string name="mac_desktop_custom_height">高さ（px）</string>
 

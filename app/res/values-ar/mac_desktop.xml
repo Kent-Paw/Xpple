@@ -50,7 +50,7 @@
     <string name="mac_desktop_resolution_auto_detail">تلقائي · يطابق الشاشة المستهدفة (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">مخصص · %1$s</string>
     <string name="mac_desktop_custom_title">دقة مخصصة</string>
-    <string name="mac_desktop_custom_hint">بكسلات الوضع الأفقي (العرض 640–3840، الارتفاع 480–2560، تُقرَّب إلى قيم زوجية)</string>
+    <string name="mac_desktop_custom_hint">بكسلات الوضع الأفقي (العرض 640–5120، الارتفاع 480–3840، تُقرَّب إلى قيم زوجية)</string>
     <string name="mac_desktop_custom_width">العرض (بكسل)</string>
     <string name="mac_desktop_custom_height">الارتفاع (بكسل)</string>
 

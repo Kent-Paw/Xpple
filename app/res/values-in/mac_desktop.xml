@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Otomatis · menyesuaikan layar target (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Khusus · %1$s</string>
     <string name="mac_desktop_custom_title">Resolusi khusus</string>
-    <string name="mac_desktop_custom_hint">Piksel lanskap (lebar 640–3840, tinggi 480–2560, dibulatkan ke angka genap)</string>
+    <string name="mac_desktop_custom_hint">Piksel lanskap (lebar 640–5120, tinggi 480–3840, dibulatkan ke angka genap)</string>
     <string name="mac_desktop_custom_width">Lebar (px)</string>
     <string name="mac_desktop_custom_height">Tinggi (px)</string>
 

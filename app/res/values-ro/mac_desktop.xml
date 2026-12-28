@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Auto · corespunde ecranului țintă (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Personalizat · %1$s</string>
     <string name="mac_desktop_custom_title">Rezoluție personalizată</string>
-    <string name="mac_desktop_custom_hint">Pixeli în format peisaj (lățime 640–3840, înălțime 480–2560, rotunjiți la valori pare)</string>
+    <string name="mac_desktop_custom_hint">Pixeli în format peisaj (lățime 640–5120, înălțime 480–3840, rotunjiți la valori pare)</string>
     <string name="mac_desktop_custom_width">Lățime (px)</string>
     <string name="mac_desktop_custom_height">Înălțime (px)</string>
 

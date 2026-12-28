@@ -47,7 +47,7 @@
     <string name="mac_desktop_resolution_auto_detail">자동 · 대상 디스플레이에 맞춤(%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">사용자 지정 · %1$s</string>
     <string name="mac_desktop_custom_title">사용자 지정 해상도</string>
-    <string name="mac_desktop_custom_hint">가로 방향 픽셀(너비 640–3840, 높이 480–2560, 짝수로 반올림)</string>
+    <string name="mac_desktop_custom_hint">가로 방향 픽셀(너비 640–5120, 높이 480–3840, 짝수로 반올림)</string>
     <string name="mac_desktop_custom_width">너비(px)</string>
     <string name="mac_desktop_custom_height">높이(px)</string>
     <string name="mac_desktop_mode">연결 방식</string>

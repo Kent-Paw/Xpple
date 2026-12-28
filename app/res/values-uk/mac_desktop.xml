@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Авто · відповідає цільовому дисплею (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Власна · %1$s</string>
     <string name="mac_desktop_custom_title">Власна роздільна здатність</string>
-    <string name="mac_desktop_custom_hint">Пікселі в альбомній орієнтації (ширина 640–3840, висота 480–2560, округлення до парних значень)</string>
+    <string name="mac_desktop_custom_hint">Пікселі в альбомній орієнтації (ширина 640–5120, висота 480–3840, округлення до парних значень)</string>
     <string name="mac_desktop_custom_width">Ширина (пкс)</string>
     <string name="mac_desktop_custom_height">Висота (пкс)</string>
 

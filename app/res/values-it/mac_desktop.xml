@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Automatico · corrisponde allo schermo di destinazione (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Personalizzato · %1$s</string>
     <string name="mac_desktop_custom_title">Risoluzione personalizzata</string>
-    <string name="mac_desktop_custom_hint">Pixel in orizzontale (larghezza 640–3840, altezza 480–2560, arrotondati a valori pari)</string>
+    <string name="mac_desktop_custom_hint">Pixel in orizzontale (larghezza 640–5120, altezza 480–3840, arrotondati a valori pari)</string>
     <string name="mac_desktop_custom_width">Larghezza (px)</string>
     <string name="mac_desktop_custom_height">Altezza (px)</string>
 

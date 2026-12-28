@@ -12,8 +12,8 @@ import java.util.Set;
  * computer" mode. Kept free of Android framework imports so host-side unit tests run directly.
  */
 final class MacDesktop {
-    static final int MIN_WIDTH = 640, MAX_WIDTH = 3840;
-    static final int MIN_HEIGHT = 480, MAX_HEIGHT = 2560;
+    static final int MIN_WIDTH = 640, MAX_WIDTH = 5120;
+    static final int MIN_HEIGHT = 480, MAX_HEIGHT = 3840;
     static final int DEFAULT_WIDTH = 1920, DEFAULT_HEIGHT = 1080, DEFAULT_DPI = 160;
     // MediaFormat.COLOR_RANGE_FULL (1), COLOR_STANDARD_BT709 (1), COLOR_TRANSFER_SDR_VIDEO (3).
     static final String FULL_RANGE_COLOR_OPTIONS = "color-range=1,color-standard=1,color-transfer=3";

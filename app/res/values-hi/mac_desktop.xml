@@ -64,7 +64,7 @@
     <string name="mac_desktop_resolution_auto_detail">ऑटो · लक्षित डिस्प्ले से मेल खाता है (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">कस्टम · %1$s</string>
     <string name="mac_desktop_custom_title">कस्टम रेज़ोल्यूशन</string>
-    <string name="mac_desktop_custom_hint">लैंडस्केप पिक्सेल (चौड़ाई 640–3840, ऊंचाई 480–2560, सम मानों में पूर्णांकित)</string>
+    <string name="mac_desktop_custom_hint">लैंडस्केप पिक्सेल (चौड़ाई 640–5120, ऊंचाई 480–3840, सम मानों में पूर्णांकित)</string>
     <string name="mac_desktop_custom_width">चौड़ाई (px)</string>
     <string name="mac_desktop_custom_height">ऊंचाई (px)</string>
 

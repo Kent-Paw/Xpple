@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Auto · matches target display (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Custom · %1$s</string>
     <string name="mac_desktop_custom_title">Custom resolution</string>
-    <string name="mac_desktop_custom_hint">Landscape pixels (width 640–3840, height 480–2560, rounded to even values)</string>
+    <string name="mac_desktop_custom_hint">Landscape pixels (width 640–5120, height 480–3840, rounded to even values)</string>
     <string name="mac_desktop_custom_width">Width (px)</string>
     <string name="mac_desktop_custom_height">Height (px)</string>
 

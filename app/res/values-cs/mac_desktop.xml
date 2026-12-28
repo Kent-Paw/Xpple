@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Automaticky · odpovídá cílovému displeji (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Vlastní · %1$s</string>
     <string name="mac_desktop_custom_title">Vlastní rozlišení</string>
-    <string name="mac_desktop_custom_hint">Pixely na šířku (šířka 640–3840, výška 480–2560, zaokrouhleno na sudé hodnoty)</string>
+    <string name="mac_desktop_custom_hint">Pixely na šířku (šířka 640–5120, výška 480–3840, zaokrouhleno na sudé hodnoty)</string>
     <string name="mac_desktop_custom_width">Šířka (px)</string>
     <string name="mac_desktop_custom_height">Výška (px)</string>
 

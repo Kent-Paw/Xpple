@@ -50,7 +50,7 @@
     <string name="mac_desktop_resolution_auto_detail">Otomatik · hedef ekranla eşleşir (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Özel · %1$s</string>
     <string name="mac_desktop_custom_title">Özel çözünürlük</string>
-    <string name="mac_desktop_custom_hint">Yatay piksel (genişlik 640–3840, yükseklik 480–2560, çift sayıya yuvarlanır)</string>
+    <string name="mac_desktop_custom_hint">Yatay piksel (genişlik 640–5120, yükseklik 480–3840, çift sayıya yuvarlanır)</string>
     <string name="mac_desktop_custom_width">Genişlik (px)</string>
     <string name="mac_desktop_custom_height">Yükseklik (px)</string>
 

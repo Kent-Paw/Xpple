@@ -50,7 +50,7 @@
     <string name="mac_desktop_resolution_auto_detail">Automática · se ajusta a la pantalla de destino (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Personalizada · %1$s</string>
     <string name="mac_desktop_custom_title">Resolución personalizada</string>
-    <string name="mac_desktop_custom_hint">Píxeles en horizontal (ancho 640–3840, alto 480–2560, redondeados a valores pares)</string>
+    <string name="mac_desktop_custom_hint">Píxeles en horizontal (ancho 640–5120, alto 480–3840, redondeados a valores pares)</string>
     <string name="mac_desktop_custom_width">Ancho (px)</string>
     <string name="mac_desktop_custom_height">Alto (px)</string>
 

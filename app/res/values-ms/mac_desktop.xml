@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Auto · sepadan dengan paparan sasaran (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Tersuai · %1$s</string>
     <string name="mac_desktop_custom_title">Resolusi tersuai</string>
-    <string name="mac_desktop_custom_hint">Piksel landskap (lebar 640–3840, tinggi 480–2560, dibundarkan kepada nilai genap)</string>
+    <string name="mac_desktop_custom_hint">Piksel landskap (lebar 640–5120, tinggi 480–3840, dibundarkan kepada nilai genap)</string>
     <string name="mac_desktop_custom_width">Lebar (px)</string>
     <string name="mac_desktop_custom_height">Tinggi (px)</string>
 

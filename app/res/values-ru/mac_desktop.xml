@@ -47,7 +47,7 @@
     <string name="mac_desktop_resolution_auto_detail">Авто · соответствует целевому дисплею (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Пользовательское · %1$s</string>
     <string name="mac_desktop_custom_title">Пользовательское разрешение</string>
-    <string name="mac_desktop_custom_hint">Пиксели в горизонтальной ориентации (ширина 640–3840, высота 480–2560, округляется до чётных значений)</string>
+    <string name="mac_desktop_custom_hint">Пиксели в горизонтальной ориентации (ширина 640–5120, высота 480–3840, округляется до чётных значений)</string>
     <string name="mac_desktop_custom_width">Ширина (px)</string>
     <string name="mac_desktop_custom_height">Высота (px)</string>
     <string name="mac_desktop_mode">Режим подключения</string>

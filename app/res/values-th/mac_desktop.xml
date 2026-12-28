@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">อัตโนมัติ · ตรงกับจอภาพเป้าหมาย (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">กำหนดเอง · %1$s</string>
     <string name="mac_desktop_custom_title">ความละเอียดแบบกำหนดเอง</string>
-    <string name="mac_desktop_custom_hint">พิกเซลแนวนอน (กว้าง 640–3840, สูง 480–2560, ปัดเป็นเลขคู่)</string>
+    <string name="mac_desktop_custom_hint">พิกเซลแนวนอน (กว้าง 640–5120, สูง 480–3840, ปัดเป็นเลขคู่)</string>
     <string name="mac_desktop_custom_width">ความกว้าง (px)</string>
     <string name="mac_desktop_custom_height">ความสูง (px)</string>
 

@@ -50,7 +50,7 @@
     <string name="mac_desktop_resolution_auto_detail">自動 · 匹配目標顯示器 (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">自定義 · %1$s</string>
     <string name="mac_desktop_custom_title">自定義解析度</string>
-    <string name="mac_desktop_custom_hint">橫向畫素（寬度 640–3840，高度 480–2560，自動取偶數）</string>
+    <string name="mac_desktop_custom_hint">橫向畫素（寬度 640–5120，高度 480–3840，自動取偶數）</string>
     <string name="mac_desktop_custom_width">寬度 (px)</string>
     <string name="mac_desktop_custom_height">高度 (px)</string>
 

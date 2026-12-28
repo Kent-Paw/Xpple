@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Auto · dopasowuje się do docelowego ekranu (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Niestandardowa · %1$s</string>
     <string name="mac_desktop_custom_title">Niestandardowa rozdzielczość</string>
-    <string name="mac_desktop_custom_hint">Piksele w orientacji poziomej (szerokość 640–3840, wysokość 480–2560, zaokrąglane do wartości parzystych)</string>
+    <string name="mac_desktop_custom_hint">Piksele w orientacji poziomej (szerokość 640–5120, wysokość 480–3840, zaokrąglane do wartości parzystych)</string>
     <string name="mac_desktop_custom_width">Szerokość (px)</string>
     <string name="mac_desktop_custom_height">Wysokość (px)</string>
 

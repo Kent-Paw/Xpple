@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Auto · correspond à l’écran cible (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Personnalisée · %1$s</string>
     <string name="mac_desktop_custom_title">Résolution personnalisée</string>
-    <string name="mac_desktop_custom_hint">Pixels en paysage (largeur 640–3840, hauteur 480–2560, arrondis aux valeurs paires)</string>
+    <string name="mac_desktop_custom_hint">Pixels en paysage (largeur 640–5120, hauteur 480–3840, arrondis aux valeurs paires)</string>
     <string name="mac_desktop_custom_width">Largeur (px)</string>
     <string name="mac_desktop_custom_height">Hauteur (px)</string>
 

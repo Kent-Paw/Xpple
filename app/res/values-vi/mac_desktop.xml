@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">Tự động · khớp màn hình đích (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">Tùy chỉnh · %1$s</string>
     <string name="mac_desktop_custom_title">Độ phân giải tùy chỉnh</string>
-    <string name="mac_desktop_custom_hint">Điểm ảnh ngang (rộng 640–3840, cao 480–2560, làm tròn số chẵn)</string>
+    <string name="mac_desktop_custom_hint">Điểm ảnh ngang (rộng 640–5120, cao 480–3840, làm tròn số chẵn)</string>
     <string name="mac_desktop_custom_width">Chiều rộng (px)</string>
     <string name="mac_desktop_custom_height">Chiều cao (px)</string>
 

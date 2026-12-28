@@ -63,7 +63,7 @@
     <string name="mac_desktop_resolution_auto_detail">স্বয়ংক্রিয় · লক্ষ্য ডিসপ্লের সাথে মেলে (%1$s)</string>
     <string name="mac_desktop_resolution_custom_detail">কাস্টম · %1$s</string>
     <string name="mac_desktop_custom_title">কাস্টম রেজোলিউশন</string>
-    <string name="mac_desktop_custom_hint">ল্যান্ডস্কেপ পিক্সেল (প্রস্থ 640–3840, উচ্চতা 480–2560, জোড় মানে পূর্ণাঙ্গ করা)</string>
+    <string name="mac_desktop_custom_hint">ল্যান্ডস্কেপ পিক্সেল (প্রস্থ 640–5120, উচ্চতা 480–3840, জোড় মানে পূর্ণাঙ্গ করা)</string>
     <string name="mac_desktop_custom_width">প্রস্থ (px)</string>
     <string name="mac_desktop_custom_height">উচ্চতা (px)</string>
 
