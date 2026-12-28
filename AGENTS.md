@@ -73,6 +73,11 @@ emulation:
   orientation. Keep Xpple's `MacRotation` boot-relative turns, `FULL_SENSOR` in
   `MainActivity.syncGuestDisplay`, and boot geometry from the current display orientation so
   rotating the screen keeps macOS full-screen and updates its desktop resolution.
+- **Xpple local fixes.** Keep [docs/xpple-local-fixes.md](docs/xpple-local-fixes.md) up to date
+  for fixes not yet merged into upstream `tiann/iDroid`. Before each upstream merge, check the
+  listed commits and preserve them (or adopt the equivalent upstream commit once it lands).
+  In particular, keep the `EVFILT_VNODE` link-count check from PR #5446 that prevents SQLite
+  databases such as `keychain-2.db` from being marked corrupt on fresh Data volumes.
 
 ## Repository map
 
