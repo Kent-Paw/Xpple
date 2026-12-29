@@ -16,6 +16,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
 
 /**
  * "Send to iOS" in Android's share sheet, for files: they go to the "From Android" folder of
@@ -65,8 +68,10 @@ public class SendActivity extends Activity {
             finish();
             return;
         }
+Device device = Device.current(this);
+        File storage = null;
         if (!mac) {
-            File storage = IosFiles.localStorage(this);
+            storage = IosFiles.localStorage(this, device);
             if (storage == null) {
                 Toast.makeText(this, R.string.send_no_files_app, Toast.LENGTH_LONG).show();
                 finish();
@@ -78,10 +83,19 @@ public class SendActivity extends Activity {
         // Read while this activity lives: the permission to read the files is its.
         Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
-            target.mkdirs();
-            IosFiles.shared(target);
             int done = 0;
-            for (Uri u : files) if (copy(u, target)) done++;
+            if (mac) {
+                target.mkdirs();
+                IosFiles.shared(target);
+                for (Uri u : files) if (copyMac(u, target)) done++;
+            } else {
+                target.mkdirs();
+                IosFiles.shared(target);
+                File parts = new File(device.home(this), PARTS);
+                parts.mkdirs();
+                discardParts(parts);
+                for (Uri u : files) if (copy(u, parts, target)) done++;
+            }
             int n = done;
             int res = mac ? R.plurals.send_mac_files_done : R.plurals.send_files_done;
             main.post(() -> {
@@ -92,7 +106,7 @@ public class SendActivity extends Activity {
         }, "send").start();
     }
 
-    private boolean copy(Uri u, File dir) {
+    private boolean copyMac(Uri u, File dir) {
         String name = Installer.displayName(this, u);
         if (name == null || name.isEmpty()) name = u.getLastPathSegment();
         if (name == null || name.isEmpty()) name = "file";
@@ -105,13 +119,95 @@ public class SendActivity extends Activity {
         }
         try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(f)) {
             if (in == null) throw new IOException("no stream");
-            byte[] buf = new byte[1 << 16];
-            for (int r; (r = in.read(buf)) > 0; ) out.write(buf, 0, r);
+            copyStream(in, out);
         } catch (IOException | SecurityException e) {
             f.delete();
             return false;
         }
         IosFiles.shared(f);
         return true;
+    }
+
+    private boolean copy(Uri u, File parts, File dir) {
+        String name = Installer.displayName(this, u);
+        if (name == null || name.isEmpty()) name = u.getLastPathSegment();
+        if (name == null || name.isEmpty()) name = "file";
+        name = name.replace('/', '_');
+        if (name.startsWith(".")) name = "_" + name;
+        try {
+            InputStream in = getContentResolver().openInputStream(u);
+            if (in == null) throw new IOException("no stream");
+            receive(in, parts, dir, name);
+            return true;
+        } catch (IOException | SecurityException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Where files are until they are whole: beside the device's root, so that neither iOS nor
+     * IosFiles shows them, and on its file system, so that a rename takes them in. Kernel.deleteSystem
+     * takes it away with the root.
+     */
+    static final String PARTS = "sending";
+    /** Consecutive reads of no bytes tolerated before the copy gives up (FolderStream's bound). */
+    static final int MAX_EMPTY_READS = 16;
+    private static final Set<String> writing = new HashSet<>();
+
+    /**
+     * The stream's file in `dir`, there only once it is whole and the stream closed without an
+     * error: while iOS is off nothing keeps this process after the user has left, so Android can
+     * end it half way, and a short file would look like the one that was shared. Closes the stream.
+     */
+    static File receive(InputStream stream, File parts, File dir, String name) throws IOException {
+        File part = new File(parts, UUID.randomUUID().toString());
+        synchronized (writing) { writing.add(part.getName()); }
+        try {
+            try (InputStream in = stream; OutputStream out = new FileOutputStream(part)) {
+                copyStream(in, out);
+            }
+            IosFiles.shared(part);
+            synchronized (writing) {
+                File f = new File(dir, name);
+                for (int k = 2; f.exists(); k++) {
+                    int dot = name.lastIndexOf('.');
+                    f = new File(dir, (dot > 0 ? name.substring(0, dot) : name) + " (" + k + ")" + (dot > 0 ? name.substring(dot) : ""));
+                }
+                if (!part.renameTo(f)) throw new IOException("cannot rename " + part);
+                return f;
+            }
+        } finally {
+            part.delete();
+            synchronized (writing) { writing.remove(part.getName()); }
+        }
+    }
+
+    /** What an earlier process was ended in the middle of; not another send's of this one. */
+    static void discardParts(File parts) {
+        String[] names = parts.list();
+        if (names == null) return;
+        synchronized (writing) {
+            for (String n : names) if (!writing.contains(n)) new File(parts, n).delete();
+        }
+    }
+
+    /**
+     * What the stream holds, to the file. A provider's stream can return no bytes without being
+     * at its end, and ending the copy on one leaves a short file that the toast counts as sent
+     * (AndroidFolder.streamFile, #5126).
+     */
+    static void copyStream(InputStream in, OutputStream out) throws IOException {
+        byte[] buf = new byte[1 << 16];
+        int emptyReads = 0;
+        for (int n; (n = in.read(buf)) != -1; ) {
+            if (n == 0) {
+                // As FolderStream.write bounds it: a provider that never returns data would
+                // hold this thread for good, and the part file is dropped either way.
+                if (++emptyReads >= MAX_EMPTY_READS) throw new IOException("No progress reading shared file");
+                continue;
+            }
+            emptyReads = 0;
+            out.write(buf, 0, n);
+        }
     }
 }
