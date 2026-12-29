@@ -844,8 +844,16 @@ public final class SetupActivity extends Activity {
             return;
         }
         boolean running = DownloadService.running();
-        if (!running && getSystemService(ConnectivityManager.class).isActiveNetworkMetered())
-            text(body, getString(R.string.firmware_metered, total), 15, AMBER);
+        boolean metered = false;
+        if (!running) {
+            try {
+                metered = getSystemService(ConnectivityManager.class).isActiveNetworkMetered();
+            } catch (SecurityException ignored) {
+                // Some OEM builds withhold ACCESS_NETWORK_STATE from freshly installed apps;
+                // the download still works, only the "metered" hint is skipped.
+            }
+        }
+        if (metered) text(body, getString(R.string.firmware_metered, total), 15, AMBER);
 
         progress = ui.progress(body, dp(20));
         progressText = text(body, "", 15, WHITE);

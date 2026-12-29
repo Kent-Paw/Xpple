@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E8=80=81=E6=A2=81=26AI?=
+ <Kent-Paw@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:11:15 +0800
+Subject: [PATCH] Support iOS packed 10-bit formats and formatless storage
+ textures
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+YCbCr codes read the unpacked 10-bit iOS-only packed formats (546 and
+RGB10_*_2P_PACKED twins). Packed 10-bit imageblock formats 588/589 lower
+as 16-bit per channel for imageblockSampleLength, keeping 2-byte and
+4-byte lengths.
+Compute kernels that need storage texture formats at dispatch (Adreno
+without storage access-without-format) probe provisional RGBA32 numeric
+classes through kernel_inputs_read and lowering, recording each covered
+slot for the dispatch-time variant.
+
+Signed-off-by: 老梁&AI <Kent-Paw@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/encoder.rs    | 35 ++++++-
+ crates/metal2vulkan-runtime/src/pipeline.rs   | 91 +++++++++++++++++++
+ crates/metal2vulkan/src/bind/ycbcr_convert.rs | 11 ++-
+ crates/metal2vulkan/src/metal/format/mod.rs   | 10 +-
+ 4 files changed, 140 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 015fb13937b26a367fdcd06572db93668f3a1e70..d910e744534ab7468117bd2c6a91e44dabc2b0f5 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -27,7 +27,9 @@ use crate::pipeline::{
+ use crate::record::Reach;
+ use crate::ring::{Placed, CHUNK};
+ use crate::sampler::SamplerState;
+-use crate::texture::{live_padded_plane, Region, StorageGap, Texture, TextureInner, TextureObject};
++use crate::texture::{
++    live_padded_plane, AliasForm, Region, StorageGap, Texture, TextureInner, TextureObject,
++};
+ use ash::vk;
+ use metal2vulkan::device::DeviceProfile;
+ use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
+@@ -1575,6 +1577,7 @@ impl ComputeCommandEncoder {
+             // converts at; with the first's gap, where the state has no variant.
+             let mut aliases = Vec::new();
+             let mut first = None;
++            let mut storage_specialized = false;
+             let element = |slot, gap: StorageGap| {
+                 Error::Unsupported(Gap::StorageElement {
+                     slot: Some(slot),
+@@ -1651,6 +1654,27 @@ impl ComputeCommandEncoder {
+             // range holds, which the variant reaches through storage buffers
+             // (`LoweringInputs::storage_constant_buffers`), but those bound below their argument's
+             // alignment, which the variant reaches at their addresses.
++            // Storage slots the state was compiled for with a provisional format: dispatch
++            // lowers its variant with each bound texture's actual format, so the shader's
++            // storage declaration matches the view the texture binds.
++            let profile = self.core.translator.profile();
++            for &slotted in &inner.storage_inputs {
++                let slot = slotted.index;
++                let Some(Some(texture)) = self.textures.get(slot as usize) else {
++                    continue;
++                };
++                if texture.alias().is_some() {
++                    // The loop above already named its alias form.
++                    continue;
++                }
++                let choice = metal2vulkan::metal::format::storage_image_choice(
++                    texture.descriptor().pixel_format,
++                    profile,
++                )
++                .map_err(Error::translation)?;
++                aliases.push((slot, AliasForm::Choice(choice)));
++                storage_specialized = true;
++            }
+             let constants = storage_constants(&self.slots, interface, self.core.bases) & !words;
+             let off_place = words | constants != 0;
+             let words = u64::from(words) | u64::from(constants) << 32;
+@@ -1660,10 +1684,15 @@ impl ComputeCommandEncoder {
+             // without rows runs, and its slots keep the copies.
+             let mut rows = self.rows_slots(interface);
+             let aliases = Aliases {
+-                slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
++                slots: [if first.is_some() || storage_specialized {
++                    aliases
++                } else {
++                    Vec::new()
++                }, Vec::new()],
+             };
+             let other = chroma.any() || extended != state.extended();
+-            let needed = |rows: u128| first.is_some() || words != 0 || other || rows != 0;
++            let needed =
++                |rows: u128| first.is_some() || storage_specialized || words != 0 || other || rows != 0;
+             let mut found = match needed(rows) {
+                 true => state.variant(aliases.clone(), words, chroma, rows != 0),
+                 false => None,
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index eb3776c121a24dff07a6cc52036a9c5ed7ed6899..e0ae21e01b0a8fdeca9893b8a52edb255c67c2c4 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -253,6 +253,11 @@ pub(crate) struct Compiled {
+     /// The key of an observing kernel's ragged grids at its main pipeline's size, on its
+     /// partial-threadgroups variant ([`Compiled::ragged_key`]), made with the main pipeline.
+     ragged: Option<DispatchVariant>,
++    /// The storage-texture slots this content was compiled with a provisional format for,
++    /// because the kernel needed one the pipeline descriptor does not name and the device cannot
++    /// access storage without a format. A dispatch that binds a texture to one of them lowers a
++    /// variant with that texture's format; the provisional format only lets the state be made.
++    pub(crate) storage_inputs: Vec<SlotRef>,
+     /// Whether this content's extended-range variant was observed at encode time or loaded from
+     /// disk, deduplicating marker persistence.
+     observed_extended: AtomicBool,
+@@ -1477,6 +1482,7 @@ impl Compiled {
+                 translator.compile_compute_pipeline(&compiled, &budget)
+             })
+         };
++        let mut storage_inputs: Vec<SlotRef> = Vec::new();
+         let (whole, notes, partial, image_only, source, answers) = match &descriptor.kernel {
+             StageSource::Function(function) => {
+                 let entries = &core.entries;
+@@ -1519,6 +1525,89 @@ impl Compiled {
+                         index,
+                     })
+                     .collect();
++                // A device without storage access-without-format needs each formatless
++                // storage texture slot's numeric format before it lowers the kernel, and a
++                // compute pipeline descriptor names none: a dispatch that binds the texture
++                // implies it. Compile the state with a provisional format of each numeric
++                // class in turn, found by lowering the function (cached for the real pass
++                // below); the encoder lowers a variant with each bound texture's actual
++                // format on dispatch (`Compiled::storage_inputs`). Without this, states that
++                // bind their textures only at dispatch (camera kernels such as
++                // `rwppCornerResponseShort`) cannot be made at all.
++                const PROVISIONAL: [metal2vulkan::metal::PixelFormat; 3] = [
++                    metal2vulkan::metal::PixelFormat::RGBA32Float,
++                    metal2vulkan::metal::PixelFormat::RGBA32Uint,
++                    metal2vulkan::metal::PixelFormat::RGBA32Sint,
++                ];
++                let alias_choices = inputs.storage_images.clone();
++                let profile = translator.profile();
++                let mut guess = 0usize;
++                let mut probe_inputs = inputs.clone();
++                loop {
++                    let read = translating(&core, TranslatorCall::Kernel, || {
++                        translator.kernel_inputs_read(function, &probe_inputs, &budget, entries)
++                    });
++                    let read = match read {
++                        Ok(read) => read,
++                        Err(TranslationError::NeedsInput(
++                            metal2vulkan::error::RuntimeInput::StorageTextureFormat { slot },
++                        )) => {
++                            if probe_inputs.storage_images.contains_key(&slot) {
++                                break;
++                            }
++                            let Some(&format) = PROVISIONAL.get(guess) else {
++                                break;
++                            };
++                            let choice = metal2vulkan::metal::format::storage_image_choice(
++                                format, profile,
++                            )
++                            .map_err(Error::translation)?;
++                            probe_inputs.storage_images.insert(slot, choice);
++                            storage_inputs.push(slot);
++                            continue;
++                        }
++                        Err(TranslationError::Unsupported(ref refused))
++                            if !storage_inputs.is_empty()
++                                && refused.feature == Feature::Format
++                                && guess + 1 < PROVISIONAL.len() =>
++                        {
++                            guess += 1;
++                            storage_inputs.clear();
++                            probe_inputs.storage_images = alias_choices.clone();
++                            continue;
++                        }
++                        Err(_) => break,
++                    };
++                    match translating(&core, TranslatorCall::Kernel, || {
++                        lower(&core, function, &read, &budget, entries, TranslatorCall::Kernel)
++                    }) {
++                        Ok(_) => break,
++                        Err(TranslationError::NeedsInput(
++                            metal2vulkan::error::RuntimeInput::StorageTextureFormat { slot },
++                        )) if !probe_inputs.storage_images.contains_key(&slot) => {
++                            let Some(&format) = PROVISIONAL.get(guess) else {
++                                break;
++                            };
++                            let choice = metal2vulkan::metal::format::storage_image_choice(
++                                format, profile,
++                            )
++                            .map_err(Error::translation)?;
++                            probe_inputs.storage_images.insert(slot, choice);
++                            storage_inputs.push(slot);
++                        }
++                        Err(TranslationError::Unsupported(ref refused))
++                            if !storage_inputs.is_empty()
++                                && refused.feature == Feature::Format
++                                && guess + 1 < PROVISIONAL.len() =>
++                        {
++                            guess += 1;
++                            storage_inputs.clear();
++                            probe_inputs.storage_images = alias_choices.clone();
++                        }
++                        Err(_) => break,
++                    }
++                }
++                inputs.storage_images = probe_inputs.storage_images;
+                 let plain = translating(&core, TranslatorCall::Kernel, || {
+                     translator.kernel_inputs_read(function, &inputs, &budget, entries)
+                 })
+@@ -1662,6 +1751,7 @@ impl Compiled {
+             ..answers
+         };
+         let mut compiled = Compiled::new(core, whole, form, emulated, (notes, answers));
++        compiled.storage_inputs = storage_inputs;
+         // The partial-threadgroups variant on emulated SIMD groups, of an observing kernel whose
+         // partial-threadgroups variant runs only whole SIMD groups: lowered at its first need,
+         // not here ([`Compiled::emulated_partial`]).
+@@ -1785,6 +1875,7 @@ impl Compiled {
+             main: None,
+             ragged: None,
+             emulated_partial: None,
++            storage_inputs: Vec::new(),
+             observed_extended: AtomicBool::new(false),
+         }
+     }
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_convert.rs b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+index 1dd23be12aa69e0a4e70e9e61671f54555961957..1f1e1fe895bb97841142ff68bc078031f9790bcb 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_convert.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+@@ -101,8 +101,11 @@ impl YCbCrCodes {
+     /// does not model: the 4:2:0, 4:2:2 and 4:4:4 formats of unpacked codes, 8- and 10-bit ones read
+     /// converted (`YCBCR8_420_2P`, `YCBCR10_444_2P`, ...), through the sRGB curve (their
+     /// `_sRGB` twins) or as codes (`RGB8_420_2P`, `RGB10_422_2P`, ...), and the packed 10-bit ones
+-    /// read converted or through the sRGB curve (`YCBCR10_420_2P_PACKED`,
+-    /// `YCBCR10_444_2P_PACKED_sRGB`, ...), as Metal reads them (the module docs).
++    /// read converted, through the sRGB curve or as codes (`YCBCR10_420_2P_PACKED`,
++    /// `YCBCR10_444_2P_PACKED_sRGB`, `RGB10_420_2P_PACKED`, ...), as Metal reads them (the module
++    /// docs). The code-reading packed twins (`RGB10_*_2P_PACKED`) are iOS-only formats, not part
++    /// of the macOS probes above; they read as the unpacked 10-bit formats' codes by the measured
++    /// packed layout.
+     pub fn of(format: crate::metal::format::YCbCrFormat) -> Option<YCbCrCodes> {
+         use crate::metal::format::YCbCrReads;
+         let output = match (format.reads, format.bits, format.packed) {
+@@ -110,7 +113,9 @@ impl YCbCrCodes {
+                 YCbCrOutput::Converted
+             }
+             (YCbCrReads::Srgb, 8 | 10, false) | (YCbCrReads::Srgb, 10, true) => YCbCrOutput::Srgb,
+-            (YCbCrReads::Codes, 8 | 10, false) => YCbCrOutput::Codes,
++            (YCbCrReads::Codes, 8 | 10, false) | (YCbCrReads::Codes, 10, true) => {
++                YCbCrOutput::Codes
++            }
+             _ => return None,
+         };
+         Some(YCbCrCodes {
+diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
+index 3c77952c09490ef5eebde511a554c220939f8202..d0d7e952cc63c8395577ce1f4b422e843ee8653d 100644
+--- a/crates/metal2vulkan/src/metal/format/mod.rs
++++ b/crates/metal2vulkan/src/metal/format/mod.rs
+@@ -2202,7 +2202,15 @@ pub fn color_record(formats: &[Option<PixelFormat>]) -> Option<Vec<Option<(u32,
+             record.push(None);
+             continue;
+         };
+-        let block = direct_format(format)?.block()?;
++        // A packed 10-bit code stream's pipeline state names its outputs as `R16Float` /
++        // `RG16Float` (`pipeline::link::graphics::output_format`), so its color record is theirs:
++        // 2 bytes for a single 10-bit code stream and 4 for a pair.
++        let record_format = match format {
++            PixelFormat::R10UnormPACKED => PixelFormat::R16Float,
++            PixelFormat::RG10UnormPACKED => PixelFormat::RG16Float,
++            other => other,
++        };
++        let block = direct_format(record_format)?.block()?;
+         let align = block.vertex_alignment()?;
+         let offset = end.checked_next_multiple_of(align)?;
+         end = offset.checked_add(block.size)?;

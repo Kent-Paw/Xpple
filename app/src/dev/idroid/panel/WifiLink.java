@@ -85,6 +85,11 @@ final class WifiLink {
     private final Context app;
     private final Object lock = new Object();
     private final WifiScanGate scanGate = new WifiScanGate();
+    // Android and OEM builds throttle startScan (foreground apps: 4 scans per 2 minutes; OPPO
+    // enforces its own ~24 s limit). Ask for a new scan at most every 30 s; every guest request
+    // still answers from the cached scan results.
+    private static final long SCAN_REQUEST_INTERVAL_MS = 30_000L;
+    private long nextScanRequestMs;
     private final LinkedHashMap<Network, NetEntry> wifiNetworks = new LinkedHashMap<>();
     // Callbacks can arrive before the initial active-network query returns.
     // Only a committed update or a loss supersedes the seed. A callback
@@ -698,8 +703,9 @@ final class WifiLink {
             WifiManager wm = app.getSystemService(WifiManager.class);
             if (wm != null) {
                 try {
+                    // Cached results are not evidence that a scan was allowed: clearing the
+                    // backoff here made every throttled request retry immediately.
                     raw = wm.getScanResults();
-                    if (raw != null && !raw.isEmpty()) scanGate.onAllowed();
                 } catch (SecurityException ignored) {
                     scanGate.onDenied(SystemClock.elapsedRealtime());
                     raw = null;
@@ -774,13 +780,19 @@ final class WifiLink {
             boolean skipFallbackScan = false;
             if (!startedScan) {
                 if (canAttemptScan()) {
-                    WifiManager wm = app.getSystemService(WifiManager.class);
-                    if (wm != null) {
-                        try {
-                            if (wm.startScan()) scanGate.onAllowed();
-                        } catch (SecurityException ignored) {
-                            scanGate.onDenied(SystemClock.elapsedRealtime());
-                            skipFallbackScan = true;
+                    long now = SystemClock.elapsedRealtime();
+                    if (now >= nextScanRequestMs) {
+                        nextScanRequestMs = now + SCAN_REQUEST_INTERVAL_MS;
+                        WifiManager wm = app.getSystemService(WifiManager.class);
+                        if (wm != null) {
+                            try {
+                                if (wm.startScan()) scanGate.onAllowed();
+                                // false: Android/OEM throttled this request. Keep serving cached
+                                // results; do not clear the gate or retry until the interval ends.
+                            } catch (SecurityException ignored) {
+                                scanGate.onDenied(now);
+                                skipFallbackScan = true;
+                            }
                         }
                     }
                 } else {

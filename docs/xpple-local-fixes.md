@@ -35,3 +35,27 @@ Author: 老梁&AI
 - **验证**：红魔上 iPhone 固件和 iPadOS（`files/device=iPad14,1`，iPad14,1 / 24B156）主屏图标均不再花屏，FaceTime、文件、提醒事项、地图、家庭、相机、App Store、图书、游戏、TV、设置等图标显示正常。
 - **macOS 同源问题**：红魔 macOS（MacBookAir10,1）使用系统驱动时，登录后 WindowServer 停止提交画面（`files/mac/gpu-host.log` 的 `reims-vgpu: passes over 60.0 s` 恒为 0，菜单栏时钟停在启动时间），表现为触摸无反应、触屏模拟鼠标点击无反应，手机旋转后 `idroid-mac-rotation` 请求已写入但 `idroid-mac-rotation-applied` 不更新，桌面不旋转且分辨率不变。给 `files/mac/gpu-host.args` 写入同样的 OPPO 驱动参数并重启后，桌面持续刷新；直接触摸模式（`mac_touch_mouse=false`）和触屏模拟鼠标模式（`mac_touch_mouse=true`）均可点击 Finder 等界面；强制切换横竖屏验证 `idroid-mac-rotation` 请求 0°/270° 能应用到 `idroid-mac-rotation-applied`，画面在 1216x2688 与 2688x1216 间切换并保持正向。因此这三个症状不是触摸/旋转代码失效，而是系统 Adreno 驱动导致 macOS WindowServer 停摆的下游表现；`files/mac/gpu-host.args` 应保留。
 - **限制与回退**：OPPO 驱动属于厂商闭源文件，不能提交到仓库或重新分发；跨 OEM/跨 Android 版本组合只作为红魔本机实验性规避，存在其他兼容性风险。需要恢复系统驱动时，删除三份 `gpu-host.args` 并重启应用即可；旧图标缓存备份可保留或恢复。
+## Adreno（OPPO Pad Mini）Metal 翻译兼容：打包 10-bit 格式、imageblock 长度与无格式存储纹理
+
+- **状态**：本地修复，已包含在 `gpu/patches/metal2vulkan/Support-iOS-packed-10-bit-formats-and-formatless-sto.patch`；对应 `work/src/metal2vulkan` 提交 `098093a`。
+- **症状**：OPPO Pad Mini（OPD2515，Android 16 / API 37，Adreno）启动 iPadOS 27.2.1 时，`gpu-host.log` 出现相机渲染管线拒绝：
+  - `fragmentTransformYUV` 的格式 `546`（`RGB10_XR_sRGB` 的打包双胞胎）报 `NotImplemented(Format)`；
+  - imageblock 像素格式 `588`/`589` 报 `imageblockSampleLength` 无法计算；
+  - 相机 compute kernel `rwppCornerResponseShort` 报 `NeedsInput(StorageTextureFormat { stage: Kernel, class: Texture, index: 1 })`。
+- **修复**：
+  1. `ycbcr_convert.rs` 的 `YCbCrCodes::of` 增加 `(Codes, 10, true) => YCbCrOutput::Codes`，把 iOS 独有的 `RGB10_*_2P_PACKED` 双胞胎按解包 10-bit codes 处理，`fragmentTransformYUV` 管线可正常创建。
+  2. `metal/format/mod.rs` 的 `color_record` 将 `R10UnormPACKED => R16Float`、`RG10UnormPACKED => RG16Float` 后再计算 block 大小，使格式 `588` 的 `imageblockSampleLength` 为 2 字节、`589` 为 4 字节。
+  3. 运行时在设备缺少 storage access-without-format 时，对需要格式的存储纹理槽位用 `RGBA32Float/Uint/Sint` 依次试探 `kernel_inputs_read` 与函数 lowering，把成功覆盖的槽位记录到 `Compiled::storage_inputs`，dispatch 时再按实际绑定纹理的格式生成 variant（`pipeline.rs`、`encoder.rs`）。
+- **验证**：APK `0.12.0-110-gpu-storage-probe`（versionCode 1609）安装到 OPPO Pad Mini；日志中 `546`/`588`/`589` 拒绝与 `fragmentTransformYUV` 报错全部消失，`rwppCornerResponseShort` 的 `StorageTextureFormat` 拒绝消失。
+- **仍存在的限制**：`rwppCornerResponseShort` 随后被翻译器以 `Imageblocks` 功能 `NotImplemented, cause SliceWrite` 拒绝，相机该 compute 管线仍未创建；这是 imageblock 切片写入支持问题，与上面三类格式问题无关。
+
+## Android 隐藏 API 豁免与 OPPO Wi-Fi 扫描节流
+
+- **状态**：本地修复（`app/src/dev/idroid/panel/HiddenApis.java`、`IdroidApp.java`、`WifiLink.java`、`SetupActivity.java`），已包含在 versionCode 1609 APK。
+- **症状**：OPPO 平板启动日志出现 `HostPrivilege ... IWifiManager ... using linking: denied` 等隐藏 API 拒绝，以及 `OplusWifiLimitScanForApp` / `WifiService: Failed to start scan` 约每 6 秒一次的扫描节流日志。
+- **修复**：
+  1. 新增 `HiddenApis.unlock()`，在 `IdroidApp.onCreate()` 中、`HostPrivilege.init(this)` 之前调用 `HiddenApiBypass.addHiddenApiExemptions("L")`，覆盖链接隐藏 API 的类加载。
+  2. `WifiLink` 限制主动 `startScan()` 最短间隔 30 秒，不再因 `startScan()` 返回 `false` 清 gate 或立刻重试；缓存扫描结果仍可返回；`SecurityException` 继续走 `scanGate.onDenied` 路径。
+  3. `SetupActivity.firmware()` 对 `ConnectivityManager.isActiveNetworkMetered()` 捕获 `SecurityException`，避免 OEM 未授予 `ACCESS_NETWORK_STATE` 时固件页崩溃。
+- **验证**：安装 1609 后重新启动 iPadOS 进入主屏，logcat 中未再出现 `hiddenapi ... denied`、`OplusWifiLimitScanForApp`、`Failed to start scan` 或 `scan request is throttled`。
+- **安装注意**：OPPO 上必须用 `adb install -r --no-streaming` 保留 `files/pad` 数据；流式安装曾触发安装器清理应用数据。

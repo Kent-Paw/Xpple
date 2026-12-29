@@ -17,6 +17,9 @@ public final class IdroidApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        // Must run before any class that links against hidden framework methods (HostPrivilege,
+        // PrivilegeRootServer) is initialized; otherwise ART logs and denies those links.
+        HiddenApis.unlock();
         HostPrivilege.init(this);
     }
 
