@@ -265,7 +265,8 @@ public final class SetupActivity extends Activity {
         title.setText(words(getText(R.string.welcome_title)));
         // One line of what this is, the choice, then the small print: the page is the
         // choice's, and fits a phone's screen without scrolling.
-        text(body, getText(R.string.welcome_body), 16, WHITE);
+        text(body, getText(Device.current(this) == Device.VISION
+                ? R.string.vision_intro : R.string.welcome_body), 16, WHITE);
         next.setText(R.string.welcome_start);
         // Which device: the one the app is now is marked, and another is a tap away. The
         // words around, the checks and the firmware that follow are the chosen one's.
@@ -399,7 +400,7 @@ public final class SetupActivity extends Activity {
             // A download given up on may be what takes the room: it can go from here, as the
             // firmware's step, which this one keeps the user from, would let it.
             if (onlySpace && !DownloadService.running() && !Kernel.hasFirmware(this)
-                    && FirmwareDownload.have(this) > 0)
+                    && FirmwareDownload.hasDownload(this))
                 button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
         }
         next.setEnabled(ok);
@@ -453,7 +454,7 @@ public final class SetupActivity extends Activity {
      * the firmware's step, which this one keeps the user from, would let it.
      */
     private void offerCancelDownload() {
-        if (!DownloadService.running() && !Kernel.hasFirmware(this) && FirmwareDownload.have(this) > 0)
+        if (!DownloadService.running() && !Kernel.hasFirmware(this) && FirmwareDownload.hasDownload(this))
             button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
     }
 
@@ -476,6 +477,10 @@ public final class SetupActivity extends Activity {
      * that reads as the next thing to press.
      */
     private void offerCpu() {
+        if (Device.current(this) == Device.VISION) {
+            text(body, getString(R.string.vision_gpu_required), 15, WHITE);
+            return;
+        }
         TextView link = text(body, getString(R.string.gpu_cpu_anyway), 13, GREY);
         link.setPaintFlags(link.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
         link.setAlpha(0.7f);
@@ -488,6 +493,7 @@ public final class SetupActivity extends Activity {
      * the CPU without asking, and the system that worked yesterday is refused today.
      */
     private void sayWhatChanged() {
+        if (Device.current(this) == Device.VISION) return;
         if (Kernel.hasFirmware(this)) text(body, words(getText(R.string.gpu_required_before)), 15, WHITE);
     }
 
@@ -755,7 +761,7 @@ public final class SetupActivity extends Activity {
         return Kernel.hasFirmware(this) + "/" + FirmwareDownload.downloaded(this) + "/" + DownloadService.running()
                 + "/" + (s.phase == FirmwareDownload.Phase.FAILED) + "/" + DownloadService.installing()
                 + "/" + FirmwareInstall.status.phase + "/" + DownloadService.localRunning()
-                + "/" + (FirmwareDownload.have(this) == 0) + "/" + hasStaging();
+                + "/" + FirmwareDownload.hasDownload(this) + "/" + hasStaging();
     }
 
     private boolean hasStaging() {
@@ -869,7 +875,7 @@ public final class SetupActivity extends Activity {
             button(body, getString(R.string.firmware_pause), v -> DownloadService.pause(this));
             return;
         }
-        boolean started = FirmwareDownload.have(this) > 0;
+        boolean started = FirmwareDownload.hasDownload(this);
         if (!Setup.storageOk(this)) {
             text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
                     Setup.bytes(Setup.storageNeeded(this))), 15, RED);
@@ -895,9 +901,11 @@ public final class SetupActivity extends Activity {
      * so, and the download starts from nothing next time. Not while it runs: pause it first.
      */
     private void cancelDownload() {
+        long have = FirmwareDownload.have(this);
         Dialogs.danger(Dialogs.builder(this)
                 .setTitle(getString(R.string.firmware_cancel))
-                .setMessage(getString(R.string.firmware_cancel_detail, Setup.bytes(FirmwareDownload.have(this))))
+                .setMessage(have > 0 ? getString(R.string.firmware_cancel_detail, Setup.bytes(have))
+                        : getString(R.string.firmware_delete))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.firmware_cancel_confirm, (dialog, which) -> {
                     if (!DownloadService.running()) FirmwareDownload.delete(this);
@@ -959,7 +967,8 @@ public final class SetupActivity extends Activity {
     private void firstBoot() {
         title.setText(words(getText(R.string.first_boot_title)));
         boolean mac = Device.current(this) == Device.MAC;
-        text(body, getText(mac ? R.string.first_boot_body_mac : R.string.first_boot_body), 16, WHITE);
+        text(body, getText(Device.current(this) == Device.VISION ? R.string.vision_intro
+                : mac ? R.string.first_boot_body_mac : R.string.first_boot_body), 16, WHITE);
         boolean firmware = Kernel.hasFirmware(this);
         if (!firmware) text(body, getString(R.string.first_boot_no_firmware), 15, RED);
         next.setText(words(getText(R.string.first_boot_start)));

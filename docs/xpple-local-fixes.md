@@ -37,7 +37,7 @@ Author: 老梁&AI
 - **限制与回退**：OPPO 驱动属于厂商闭源文件，不能提交到仓库或重新分发；跨 OEM/跨 Android 版本组合只作为红魔本机实验性规避，存在其他兼容性风险。需要恢复系统驱动时，删除三份 `gpu-host.args` 并重启应用即可；旧图标缓存备份可保留或恢复。
 ## Adreno（OPPO Pad Mini）Metal 翻译兼容：打包 10-bit 格式、imageblock 长度与无格式存储纹理
 
-- **状态**：本地修复，已包含在 `gpu/patches/metal2vulkan/Support-iOS-packed-10-bit-formats-and-formatless-sto.patch`；对应 `work/src/metal2vulkan` 提交 `098093a`。
+- **状态**：本地修复，已包含在 `gpu/patches/metal2vulkan/Support-iOS-packed-10-bit-formats-and-formatless-sto.patch`；对应 `work/src/metal2vulkan` 提交 `098093a`（2026-12-30 同步上游 pin `9d1c797` 后以 `ca82dd01` 重放）。
 - **症状**：OPPO Pad Mini（OPD2515，Android 16 / API 37，Adreno）启动 iPadOS 27.2.1 时，`gpu-host.log` 出现相机渲染管线拒绝：
   - `fragmentTransformYUV` 的格式 `546`（`RGB10_XR_sRGB` 的打包双胞胎）报 `NotImplemented(Format)`；
   - imageblock 像素格式 `588`/`589` 报 `imageblockSampleLength` 无法计算；
@@ -59,3 +59,15 @@ Author: 老梁&AI
   3. `SetupActivity.firmware()` 对 `ConnectivityManager.isActiveNetworkMetered()` 捕获 `SecurityException`，避免 OEM 未授予 `ACCESS_NETWORK_STATE` 时固件页崩溃。
 - **验证**：安装 1609 后重新启动 iPadOS 进入主屏，logcat 中未再出现 `hiddenapi ... denied`、`OplusWifiLimitScanForApp`、`Failed to start scan` 或 `scan request is throttled`。
 - **安装注意**：OPPO 上必须用 `adb install -r --no-streaming` 保留 `files/pad` 数据；流式安装曾触发安装器清理应用数据。
+
+
+## 2026-12-30 同步上游 `69c19c9c`
+
+- **同步范围**：从上游 `e4d1fbb` 合并到 `69c19c9c`（53 个提交），主要包括 visionOS 27.2.1 设备支持、GPU 同步到 `reims-vgpu 54088c0` / `metal2vulkan 9d1c797`（PanVK / 低内存 / 60Hz / metal2vulkan 系列更新）、app 手机显示默认 Auto 与中低端 2×/60Hz、Mac 鼠标/触控板/键盘输入修复、kernel BSD/kevent/ACL/sandbox/swap/YCbCr WiFi 修复、fwprep 固件保留/xattr/mode/vision、installer 安全修复等。
+- **合并时保留的 Xpple 本地逻辑**：
+  - macOS 运行时旋转：`MacRotation.java`、`MainActivity.syncGuestDisplay` 的 `FULL_SENSOR` + `syncMacRotation()`、`PanelView` 的 `displayQuarterTurns`/`macQuarterTurns`、`Device.macPanelGeometry` 按当前显示尺寸；不采用上游静态 `MacOrientation` 设置。
+  - `Device.listed()` 保留 `DUO` 并加入上游 `VISION`；`Gpu.java` SYSTEM 条件包含 `PHONE/DUO/PAD/VISION`；`GuestFiles.registry` 保留 `Device.DUO` 环境变量逻辑。
+  - `kernel/iokit.cpp` swap blank 逻辑保留 `if (swap.display != g_active_display) continue;` 后再处理 `g_shared_front`。
+  - `tools/fwprep/cache.go` 同时保留 `duoCodePatches` 与上游 `visionCodePatches`；`install.go` 保留 Xpple `firmwareSet` 的 `exclaveOSImage/exclaveOSSize` 字段；`registry.go` 保留 `iPhone19,4` duo fills 和 `Device.DUO` 双 shim 逻辑。
+  - GPU 补丁 `Support-iOS-packed-10-bit-formats-and-formatless-sto.patch` 追加到上游 `metal2vulkan` series 末尾，并按上游 `9d1c797` 新编译架构重接：`pipeline.rs` 的 provisional storage format 探测与 `Compiled::storage_inputs`，`encoder.rs` 按实际纹理格式向 `Aliases`/`SlotForm` 注入 `AliasForm::Choice` 并在 `lowered` 中参与 variant 选择。
+- **移除过时测试**：删除 Xpple 自有 `tools/fwprep/mac_quarantine_agent_test.go`。上游 `macCoreAgents` 处理策略已改为保留 core agent 的 `RunAtLoad`，`com.apple.coreservices.uiagent` 仍保留在 `macCoreAgents` 中，原测试断言“必须去掉 RunAtLoad”已与当前行为不符；`bash tools/fwprep/with-apfs.sh test ./...` 全部通过。

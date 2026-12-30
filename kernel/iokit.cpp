@@ -1499,16 +1499,19 @@ void size_disk() {
   struct statfs hs{};
   statfs(hp, &hs);
   const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
+  constexpr uint64_t kIscSize = 512ull << 20;  // a Mac's iSC partition, its disk and volumes: their own
   int whole_disk = -1;
-  uint64_t top = 0;
+  uint64_t top = 0, partitions_end = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
     auto& n = g_nodes[i];
     if (n.id > top) top = n.id;
     if (n.cls != "IOMedia" && n.cls != "AppleAPFSMedia" && n.cls != "AppleAPFSVolume") continue;
     if (n.cls == "IOMedia" && conforms(n, "AppleAPFSMedia") && identity::homeview() && !formatted_container())
       std::erase(n.chain, "AppleAPFSMedia");
+    const Value* base = n.props.get("Base");
+    if (base) partitions_end = std::max(partitions_end, base->num + size);
     for (auto& kv : n.props.dict)
-      if (kv.first == "Size") kv.second.num = size;
+      if (kv.first == "Size" && kv.second.num != kIscSize) kv.second.num = size;
     if (whole_disk < 0 && n.cls == "IOMedia") {
       const Value* bsd = n.props.get("BSD Name");
       const Value* whole = n.props.get("Whole");
@@ -1516,6 +1519,10 @@ void size_disk() {
         whole_disk = static_cast<int>(i);
     }
   }
+  // A Mac's disk0 holds its partitions, which say where they start.
+  if (whole_disk >= 0 && partitions_end)
+    for (auto& kv : g_nodes[whole_disk].props.dict)
+      if (kv.first == "Size") kv.second.num = partitions_end;
   // spaceattributiond resolves the boot container's root disk size by walking up parents
   // in IOService for an IOBlockStorageDevice and then down to its child IOMedia ("Size").
   // Ensure existing registries also sit the whole physical disk beneath one.
@@ -2837,6 +2844,9 @@ struct FrontBuffer {
   bool missed_scan = false;
 };
 FrontBuffer g_front;
+// With separate HID and display processes the front's mapping is private to
+// the compositor. The panel can map its own view for fallback and screenshots.
+std::atomic<uint32_t>* g_shared_front = nullptr;
 // The surface a thread of the link reads: held for the read, so its pages stay.
 thread_local uint32_t t_front_read = 0;
 
@@ -2869,6 +2879,7 @@ void front_unlock() {
 }
 
 void retire_front() {
+  if (g_shared_front) g_shared_front->store(0);
   uint32_t old = 0;
   {
     std::lock_guard<std::mutex> hold(g_front.lock);
@@ -3146,9 +3157,10 @@ void frame_info_enable(bool on) {
 // measured: its third frame waits for the first surface's event to reach the value its
 // first swap named). A phone's framebuffer driver does both in the kernel. Here a thread of
 // the process that swaps does, in the swaps' order, so SwapEnd returns at once while the
-// display is visible (and paces to show_swaps's hidden cadence while the Android app
-// explicitly has no visible display surface); the events are the GPU's (kernel/gpu.h), a
-// port of theirs a kernel object.
+// display keeps up (that of a swap with events waits while more than kSwapsPending are unshown,
+// and every one paces to show_swaps's hidden cadence while the Android app explicitly has no
+// visible display surface); the events are the GPU's (kernel/gpu.h), a port of theirs a kernel
+// object.
 struct SwapEvent {
   uint64_t name;  // the event's port's
   uint64_t value;
@@ -3172,13 +3184,19 @@ struct Swap {
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   uint64_t requested = 0;  // the presentation time it asks for, a mach continuous time (0: none)
-  uint64_t seq = 0;          // monotonic queue sequence for hidden SwapEnd pacing
+  uint64_t seq = 0;          // monotonic queue sequence for SwapEnd's waits
   bool blank = false;        // no swap: the panel is turned off, and shows no surface
   bool held = false;         // extra queue reference if no layer holds the eventless swap's surface
   bool presentable = false;  // valid_picture_layout() held when enqueued
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
+// How many swaps, its own among them, may still be without the host's reply as SwapEnd returns.
+// The compositor's surfaces do not hold it back: it is the GPU's work on them that waits. On a
+// GPU slower than the refresh (a Mali-G615 MC2 at 120 Hz) a page change queued up to 24
+// swaps, shown one by one, the last of them 200 to 300 ms late. Two let a picture take up to two
+// refreshes at the full rate; one is 8 ms less behind there, but would hold such a phone back.
+constexpr size_t kSwapsPending = 2;
 
 // Where a surface's picture rows are, for the panel link: the surface's own, or the colour plane of a
 // 10-bit extended-range BGR plane and an 8-bit alpha one (which compositors can draw on the GPU),
@@ -3252,6 +3270,19 @@ if (rows.xr && !said_before(0x10B1A9E000000000ull | lay.pixel_format))
   return true;
 }
 
+bool shared_front_lock(hostlink::Picture* out) {
+  uint32_t id = g_shared_front->load();
+  if (!id || !prepare_picture(0, id, out)) return false;
+  // The compositor can replace or retire its front while we map it here.
+  if (g_shared_front->load() != id) {
+    iosurface::unhold(id);
+    return false;
+  }
+  t_front_read = id;
+  iosurface::cpu_reads(id);
+  return true;
+}
+
 void wait_failed(uint32_t id, const SwapEvent& e) {
   ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", id,
        (unsigned long long)e.name, (unsigned long long)e.value);
@@ -3276,6 +3307,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
     result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value,
                                swap_id, not_before_ns, hidden);
     if (result == Result::Unconfirmed) {
+      if (g_shared_front) g_shared_front->store(0);
       // The source may be writable again, even if it has the same id as the
       // previous front. Retire both holds without publishing or scanning it.
       // Keep the release pending until the next swap, as for a held surface.
@@ -3310,6 +3342,9 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap_id, e);
   }
   if (!valid) return false;
+  // Both presentation paths have a readable front. Publish it while the new
+  // surface is pinned, before releasing the old one. IDNP is per client.
+  if (g_shared_front) g_shared_front->store(surface_id);
   bool notify_missed = false;
   if (changed) {
     uint32_t old;
@@ -3462,7 +3497,15 @@ std::deque<Swap> g_swaps;
 int g_swaps_pid = 0;  // the process whose thread shows them
 std::atomic<bool> g_display_hidden{false};  // Android app explicitly reported no visible surface
 uint64_t g_swap_enqueued = 0;
+uint64_t g_swap_taken = 0;  // the last one show_swaps took from the queue
 uint64_t g_swap_done = 0;
+
+// How many swaps up to `seq` are not done (g_swaps_lock held): the one show_swaps has taken, and
+// those in the queue. One that a newer swap replaced there is neither.
+size_t swaps_pending(uint64_t seq) {
+  return (g_swap_taken > g_swap_done) +
+         std::count_if(g_swaps.begin(), g_swaps.end(), [&](const Swap& s) { return s.seq && s.seq <= seq; });
+}
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).  The
@@ -3599,6 +3642,7 @@ void* show_swaps(void*) {
       }
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
+      if (swap.seq) g_swap_taken = swap.seq;
       superseded_evented =
           !g_front_on_host.load() &&
           last_present_ms != 0 &&
@@ -3610,6 +3654,7 @@ void* show_swaps(void*) {
     if (swap.blank) {
       // A blank queued by the active display is the only one that turns the host panel off.
       if (swap.display != g_active_display) continue;
+      if (g_shared_front) g_shared_front->store(0);
       // The GPU's host shows the surface no longer, so the compositor may let go of it
       // and any pending release signals from the previous swap can fire immediately.
       last_present_ms = 0;
@@ -3761,8 +3806,11 @@ void swaps_blank() {
 // The event a port of the caller's names in a swap's state: 0 where it is none of the GPU's.
 uint64_t swap_event_name(uint32_t port) {
   uint64_t data = 0;
-  if (!port || ipc::kobject_of(port, &data) != Kobj::kIoConnect || !(data & gpu::kEventPortTag)) return 0;
-  return data & ~gpu::kEventPortTag;
+  if (!port) return 0;
+  const Kobj kind = ipc::kobject_of(port, &data);
+  if (kind == Kobj::kIoSurface) return iosurface::event_name(static_cast<uint32_t>(data));
+  if (kind == Kobj::kIoConnect && (data & gpu::kEventPortTag)) return data & ~gpu::kEventPortTag;
+  return 0;
 }
 
 void swap_end(Swap swap) {
@@ -3788,6 +3836,7 @@ void swap_end(Swap swap) {
     g_swaps.clear();
     g_display_hidden.store(false, std::memory_order_relaxed);
     g_swap_enqueued = 0;
+    g_swap_taken = 0;
     g_swap_done = 0;
     pthread_t thread;
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
@@ -3841,6 +3890,7 @@ void swap_end(Swap swap) {
   const uint64_t seq = ++g_swap_enqueued;
   swap.seq = seq;
   const bool wait_hidden = !swap.blank && g_display_hidden.load(std::memory_order_acquire);
+  const bool wait_shown = !swap.blank && !is_eventless_swap(swap) && g_front_on_host.load();
   g_swaps.push_back(std::move(swap));
   hold.unlock();
   g_swaps_changed.notify_all();
@@ -3854,6 +3904,12 @@ void swap_end(Swap swap) {
     g_swaps_changed.wait_for(hold, std::chrono::seconds(2), [&] {
       return g_swap_done >= seq || !g_display_hidden.load(std::memory_order_acquire);
     });
+  } else if (wait_shown) {
+    // The compositor draws its next frame for the time it is then: held here it skips the
+    // frames the display has no time for, where a queue would show them all, ever later.
+    hold.lock();
+    g_swaps_changed.wait_for(hold, std::chrono::milliseconds(kSwapWaitMs),
+                             [&] { return swaps_pending(seq) <= kSwapsPending; });
   }
 }
 
@@ -4201,21 +4257,26 @@ bool is_indirect_touchpad(int node) {
 // DisplayIntegrated=false), omit kOptDisplayIntegrated and kFromEdgeTip so backboardd/UIKit
 // classifies contacts as indirect touches driving native focus parallax and momentum.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
-  if (finger >= carplay::kMaxTouchSlots || phase > 3) return;
+  if (finger >= carplay::kMaxTouchSlots || phase > 4) return;
   const bool car = g_nodes[d.node].car_touch;
+  const bool hover = phase == 4;
+  if (hover && (car || finger != 0 || !identity::vision() || g_fingers[0].down)) return;
   const bool touchpad = !car && is_indirect_touchpad(d.node);
   auto* fingers = car ? g_car_fingers : g_fingers;
-  auto& f = fingers[finger];
-  if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
+  // A hovering finger reports range and position for RealitySimulation,
+  // but does not own a contact or participate in touch scheduling.
+  auto sample = fingers[finger];
+  auto& f = hover ? sample : fingers[finger];
+  if (!hover && (phase == 0) == f.down) return;  // a second down, or a move or up with no contact
   if (!car && !finger && phase == 0) home_cores::begin();
-  if (!car && !finger && phase >= 2) home_cores::end();
+  if (!hover && !car && !finger && phase >= 2) home_cores::end();
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
   f.down = phase < 2;
   enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kCancel = 1u << 7, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
   constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
   constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
-  uint32_t change = phase == 1 ? kPosition : (kRange | kTouch);
+  uint32_t change = hover ? (kRange | kPosition) : phase == 1 ? kPosition : (kRange | kTouch);
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
@@ -4225,7 +4286,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // begins (the Home gesture from the bottom edge) fails on moves without it.
   if (phase == 0) f.from_edge = !car && !touchpad && (f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY);
   if (phase == 3) change |= kCancel;
-  if (f.from_edge) change |= kFromEdgeTip;
+  if (!hover && f.from_edge) change |= kFromEdgeTip;
   const bool mac = identity::mac();
   const bool collection = mac || touchpad;
 
@@ -4253,8 +4314,9 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   double sum_x = 0, sum_y = 0;
   uint32_t n = 1;
   for (uint32_t k = 0; k < 5; ++k) {
-    auto& g = fingers[k];
     bool changed = k == finger;
+    auto& g = changed ? f : fingers[k];
+    if (hover && !changed) continue;
     if (!g.down && !changed) continue;
     if (g.down) {
       ++active;
@@ -4266,7 +4328,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     HidDigitizerEventData e{};
     e.size = sizeof e;
     e.type = kDigitizer;
-    e.options = kHidOptAbsolute | (g.down ? kOptRange | kOptTouch : 0);
+    e.options = kHidOptAbsolute | (hover ? kOptRange : g.down ? kOptRange | kOptTouch : 0);
     e.depth = 1;
     e.x = g.x;
     e.y = g.y;
@@ -4282,7 +4344,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     q[n].h.options = e.options;
     q[n++].e = e;
   }
-  head.options = kHidOptAbsolute | (active ? kOptRange | kOptTouch : 0);
+  head.options = kHidOptAbsolute | (hover ? kOptRange : active ? kOptRange | kOptTouch : 0);
   hand.options = head.options | (touchpad ? kOptCollection : (kOptDisplayIntegrated | (mac ? kOptCollection : 0)));
   hand.x = collection && active ? sum_x / active : f.x;
   hand.y = collection && active ? sum_y / active : f.y;
@@ -5841,6 +5903,10 @@ void input_from_host(const hostlink::Input& in) {
     if (d) {
       if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
+      if (in.b == 4) {
+        touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+        return;
+      }
       if (in.b == 0) {
         // A new panel may already be taking input while the old connection is closing.
         if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
@@ -7361,7 +7427,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const Node& n = g_nodes[conn->node];
       // APFSExtendedSpaceInfo: AppleAPFSContainer's selector 8 answers a dictionary of the
       // container (by its disk's BSD name) and of each volume, as APFS.framework reads it on a
-      // Mac. One host file system holds every volume: its use is all the Data volume's.
+      // Mac. One host file system holds every volume: its use is all the Data volume's. A disk
+      // of another size (a Mac's iSC one, see size_disk) is its own, with nothing used.
       if (n.cls != "AppleAPFSContainer" || selector != 8 || n.parent < 0) {
         ILOG(kMissing, "io_connect_method_var_output %s selector %u", n.cls.c_str(), selector);
         out.ret = kIOReturnUnsupported;
@@ -7372,7 +7439,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       path::resolve("/private/var", true, hp);
       struct statfs hs{};
       statfs(hp, &hs);
-      const uint64_t size = uint64_t{hs.f_blocks} * hs.f_bsize, free = uint64_t{hs.f_bavail} * hs.f_bsize;
+      const uint64_t host = uint64_t{hs.f_blocks} * hs.f_bsize;
+      const Value* own = g_nodes[n.parent].props.get("Size");
+      const uint64_t size = own ? own->num : host;
+      const uint64_t free = size == host ? uint64_t{hs.f_bavail} * hs.f_bsize : size;
       Value info, cont;
       info.t = cont.t = Value::kDict;
       uint64_t volumes = 0;
@@ -8504,6 +8574,11 @@ void init() {
   g_acm = shm::make<AcmState>();
   g_latest_motion = shm::make<LatestMotion>();
   g_latest_compass_motion = shm::make<LatestCompassMotion>();
+  // On visionOS backboardd serves input while wakeboardd swaps the display.
+  if (identity::vision()) {
+    g_shared_front = new (shm::alloc(sizeof(std::atomic<uint32_t>))) std::atomic<uint32_t>(0);
+    hostlink::share_scanout(shared_front_lock, front_unlock);
+  }
 }
 
 }  // namespace idroid::iokit

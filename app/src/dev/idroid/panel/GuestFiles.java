@@ -46,6 +46,15 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
+    // The visionOS compositor and input driver depend on a matching shared
+    // cache and registry. Complete both checks before starting the GPU.
+    static boolean prepareVision(Context c, File root) {
+        if (!daemonJobs(c, root, false, null, null) || !registry(c, root)) return false;
+        shallowFramebuffer(root);
+        timeZone(root, Device.VISION);
+        return true;
+    }
+
     static void install(Context c, File root, boolean enableCamera, boolean enablePackages,
             boolean islandFill, boolean lockScreen) {
         Device device = Device.current(c);
@@ -425,9 +434,9 @@ final class GuestFiles {
      * older one made it, from the device tree the root keeps, or, in a root installed before
      * it kept one, from the download's or by updating the existing registry in place.
      */
-    private static void registry(Context c, File root) {
+    private static boolean registry(Context c, File root) {
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-        if (!fwprep.exists()) return;
+        if (!fwprep.exists()) return false;
         Device device = Device.current(c);
         File tree = new File(FirmwareDownload.dir(c), device.deviceTree());
         java.util.List<String> cmd = new java.util.ArrayList<>(
@@ -444,12 +453,14 @@ final class GuestFiles {
         try {
             Process p = builder.start();
             if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
+            else if (p.exitValue() == 0) return true;
+            else Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot make the registry again", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        return false;
     }
 
     /**
@@ -498,6 +509,7 @@ final class GuestFiles {
             java.util.List<String> command = new java.util.ArrayList<>(
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
             if (packages) command.add("-packages");
+            if (Device.current(c) == Device.VISION) command.add("-vision");
             if (CarPlay.enabled(c)) command.add("-carplay");
             if (Device.current(c) == Device.PHONE && Device.WATCH.installed(c))
                 command.add("-watch-companion");
