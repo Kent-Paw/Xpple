@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ApplicationCoding <76902392+ApplicationCoding@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 10:13:16 +0000
+Subject: [PATCH] Upstream-Status: Pending
+
+Signed-off-by: ApplicationCoding <76902392+ApplicationCoding@users.noreply.github.com>
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 13 +++++++++++++
+ .../src/tests/one_path.rs                     | 19 +++++++++++++++++++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index cec5245bde3e434f8314bfa799ef4a33c6423f79..5c103b9928d7bbc87f0830f9d08653ba0c19a8c5 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -873,6 +873,7 @@ impl Device {
+         let max_color_attachments = properties.limits.max_color_attachments;
+         let granularity = properties.limits.buffer_image_granularity;
+         let atom = properties.limits.non_coherent_atom_size;
++        let driver_version = properties.driver_version;
+         let render_passes = crate::render_pass::RenderPasses::new();
+         let counters = Counters::new();
+         let caches = Caches::new(
+@@ -1069,6 +1070,7 @@ impl Device {
+                 .map(|axis| axis.min(options.group_count_cap.unwrap_or(u32::MAX))),
+             ..limits
+         };
++        let driver_id = vulkan12.driver_id.as_raw();
+         // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
+         // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
+         // all virtual aliases of the same physical page (including cross-process memfd mappings),
+@@ -1116,6 +1118,17 @@ impl Device {
+                 false => 0,
+             },
+         );
++        if crate::render::spirv_dump_dir().is_some() {
++            eprintln!(
++                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
++                driver_id,
++                driver_version,
++                capabilities.feedback_loop,
++                capabilities.tile_image_color_read,
++                capabilities.raster_order,
++                capabilities.driver_bugs.contains(&DriverBug::InputAttachmentReads)
++            );
++        }
+         let core = Arc::new(Core {
+             instance,
+             physical: raw,
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 7c2327578a39eb8d9a4b6933123b5ff1be77d642..87b39120f5da7c6d9acefaea6b92505229aa0fe1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -94,6 +94,25 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "properties.device_type,",
+     ),
++    // Diagnostics only, independent of the rendering path.
++    (
++        "metal2vulkan-runtime/src/render.rs",
++        "std::env::var_os(\"M2V_DUMP_SPIRV\")",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let driver_version = properties.driver_version;",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let driver_id = vulkan12.driver_id.as_raw();",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}\",",
++    ),
++    ("metal2vulkan-runtime/src/device.rs", "driver_id,"),
++    ("metal2vulkan-runtime/src/device.rs", "driver_version,"),
+     // The stage cache's key: a stage kept on disk is read back only on the device and driver that
+     // made it, as a Vulkan pipeline cache's header keeps its data to them.
+     (

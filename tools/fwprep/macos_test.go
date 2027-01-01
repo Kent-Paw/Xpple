@@ -674,3 +674,28 @@ func TestPruneMacLaunchDirRetriesDisabledJobs(t *testing.T) {
 		t.Errorf("disabled directory after retry: %v", err)
 	}
 }
+
+func TestRemoveMacRestoreLog(t *testing.T) {
+	root := t.TempDir()
+	if err := removeMacRestoreLog(root); err != nil {
+		t.Fatalf("no log: %v", err)
+	}
+	dir := filepath.Join(root, "System/Volumes/Data/MobileSoftwareUpdate")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"restore.log", "other"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := removeMacRestoreLog(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "restore.log")); !os.IsNotExist(err) {
+		t.Errorf("restore.log is still there: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "other")); err != nil {
+		t.Errorf("another file went with it: %v", err)
+	}
+}

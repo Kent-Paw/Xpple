@@ -1,0 +1,964 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:55:18 +0000
+Subject: [PATCH] Extend deferred memoryless store omission beyond colour-only
+ VkRenderPass passes so uninterrupted dynamic rendering
+ (VK_EXT_attachment_feedback_loop_layout) and depth/stencil passes can also
+ emit VK_ATTACHMENT_STORE_OP_DONT_CARE for cleared or DontCare-loaded
+ Memoryless attachments with DontCare or direct MultisampleResolve store
+ actions:
+
+- Replace the colour-only u32 discard mask with a shared DiscardMask (u8 colour
+  bitmask plus depth and stencil flags) in pass.rs, keeping RenderCommandEncoder
+  within its size bound.
+- Allow passes with depth/stencil attachments in discardable() across both
+  VkRenderPass and dynamic rendering paths, updating Shape::discarding() to set
+  store and stencil_store to DONT_CARE independently while preserving render
+  pass compatibility.
+- Record deferred secondary command buffers on dynamic rendering by chaining
+  VkCommandBufferInheritanceRenderingInfo onto VkCommandBufferInheritanceInfo,
+  and add Pass::begin_secondary() to begin primary dynamic rendering with
+  VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT and apply DONT_CARE only
+  on uninterrupted completion.
+- Downgrade Deferred::MayDiscard to Deferred::Store in set_depth_store_action()
+  and set_stencil_store_action(), and flush deferred secondaries with STORE
+  before feedback_moves() mutates attachment layouts.
+- Report discarded depth and stencil bits in Trace::discard() and expand unit
+  and on-device tests for dynamic rendering and depth/stencil interruptions.
+
+Upstream-Status: Pending
+Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   6 +-
+ crates/metal2vulkan-runtime/src/pass.rs       | 172 +++++++++++++++-
+ crates/metal2vulkan-runtime/src/pass_trace.rs |  90 +++++++-
+ .../src/render_encoder.rs                     |  69 ++++---
+ .../metal2vulkan-runtime/src/render_pass.rs   |  85 ++------
+ .../src/tests/memoryless.rs                   | 193 +++++++++++++++++-
+ .../src/tests/pass_barriers.rs                |   2 +-
+ .../src/tests/render_pass.rs                  |  54 ++++-
+ .../src/tests/transient_resolve.rs            |  24 ++-
+ 9 files changed, 572 insertions(+), 123 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index aa8f538c98dccff43a94f6ed9588f988b526f602..5654a6b0069df8fc94635a31d500b9693385c5c8 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -4117,8 +4117,10 @@ same colour with the larger mantissas.
+   XTX, the Radeon 780M, the Iris Xe and the RTX 3090), for heap-placed memoryless textures, for
+   textures with other usages or views, or after a transient allocation fallback, it holds device
+   memory, a Private texture's image, where Metal's on an Apple GPU holds none: Metal keeps its
+-  contents in tile memory for its render pass. A pass with persistent output can also discard cleared
+-memoryless scratch colours at its uninterrupted end. A rendering interrupted mid-encoder stores every
++  contents in tile memory for its render pass. A pass with persistent output can also omit
++final stores of memoryless colour, depth and stencil scratch. This works for dynamic rendering
++and render pass objects. The first draws record in a secondary so an interruption can retain
++all stores needed by the resumed rendering. Visibility queries and late stores keep them too. A rendering interrupted mid-encoder stores every
+   attachment so the next rendering can load it. Even a transient lazily allocated attachment
+   may then need backing. An uninterrupted colour resolve can omit the final store of the
+   transient colours, depth and stencil (Render encoders below). Each non-transient memoryless
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 8e82c19b1546ac71966191bf8411d6a7a55fb6ea..e4e5aba5b62a420ec8f8d0e12d73ea8aab574518 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -7,6 +7,7 @@
+ //! level and layer with the identity swizzle, which the texture keeps. A `Clear` of a unorm, snorm
+ //! or sRGB attachment stores the device's conversion of the clear colour
+ //! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]).
++//! A final, uninterrupted rendering may omit stores of memoryless scratch ([`discardable`]).
+ //!
+ //! A texture of a format the device samples but does not render, whose word's integer format it
+ //! renders (`metal::format::WordAttachment`), is attached through a view of its word
+@@ -1173,6 +1174,108 @@ impl DiscardMask {
+     }
+ }
+ 
++/// Passes with persistent output (stored directly or resolved) and discardable `Memoryless`
++/// colour, depth, or stencil attachments (`DontCare`, or `MultisampleResolve` whose resolve target
++/// is stored directly). Excludes visibility queries, late stores, internal copies, layered
++/// rendering, and extra planes. An interrupted encoder must retain every attachment in memory
++/// until resumed draws finish.
++pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
++    if pass.layers != 1 || !pass.planes.is_empty() || desc.visibility_result_buffer.is_some() {
++        return DiscardMask::EMPTY;
++    }
++    let mut stored = false;
++    let mut mask = DiscardMask::EMPTY;
++    let check_attachment = |t: &Target,
++                            load_action: LoadAction,
++                            store_action: StoreAction,
++                            resolve_texture: Option<&Texture>,
++                            stored: &mut bool|
++     -> Option<bool> {
++        if t.stand_in.is_some() || t.ycbcr.is_some() {
++            return None;
++        }
++        match store_action {
++            StoreAction::Store => {
++                if t.resolve.is_some() || resolve_texture.is_some() {
++                    return None;
++                }
++                *stored = true;
++                Some(false)
++            }
++            StoreAction::DontCare => {
++                if t.resolve.is_some() || resolve_texture.is_some() {
++                    return None;
++                }
++                Some(
++                    matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
++                        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless,
++                )
++            }
++            StoreAction::MultisampleResolve => {
++                let (Some(resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
++                    return None;
++                };
++                if resolve.stand_in.is_some() || resolve.copy.is_some() {
++                    return None;
++                }
++                *stored = true;
++                Some(
++                    matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
++                        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless,
++                )
++            }
++            _ => None,
++        }
++    };
++    for (i, target) in pass.colors.iter().enumerate() {
++        let Some(t) = target else { continue };
++        let a = &desc.color_attachments[i];
++        let Some(discard) = check_attachment(
++            t,
++            a.load_action,
++            a.store_action,
++            a.resolve_texture.as_ref(),
++            &mut stored,
++        ) else {
++            return DiscardMask::EMPTY;
++        };
++        if discard {
++            mask.colors |= 1 << i;
++        }
++    }
++    if let Some(t) = &pass.depth {
++        let a = &desc.depth_attachment;
++        let Some(discard) = check_attachment(
++            t,
++            a.load_action,
++            a.store_action,
++            a.resolve_texture.as_ref(),
++            &mut stored,
++        ) else {
++            return DiscardMask::EMPTY;
++        };
++        mask.depth = discard;
++    }
++    if let Some(t) = &pass.stencil {
++        let a = &desc.stencil_attachment;
++        let Some(discard) = check_attachment(
++            t,
++            a.load_action,
++            a.store_action,
++            a.resolve_texture.as_ref(),
++            &mut stored,
++        ) else {
++            return DiscardMask::EMPTY;
++        };
++        mask.stencil = discard;
++    }
++    if stored {
++        mask
++    } else {
++        DiscardMask::EMPTY
++    }
++}
++
+ /// A pass descriptor checked against its textures: its attachments, by index for the colors,
+ /// and its two areas.
+ pub(crate) struct Pass {
+@@ -1614,13 +1717,67 @@ impl Pass {
+             unsafe { objects.begin(device, command, self, resumed) };
+             return;
+         }
++        // SAFETY: as the caller states, recording inline.
++        unsafe {
++            self.begin_dynamic(
++                device,
++                command,
++                resumed,
++                vk::RenderingFlags::empty(),
++                DiscardMask::EMPTY,
++            )
++        };
++    }
++
++    /// Inheritance rendering info for recording a deferred secondary command buffer on dynamic
++    /// rendering (`Capabilities::feedback_loop` true).
++    pub(crate) fn inheritance_rendering(&self) -> vk::CommandBufferInheritanceRenderingInfo<'_> {
++        vk::CommandBufferInheritanceRenderingInfo::default()
++            .flags(vk::RenderingFlags::empty())
++            .view_mask(0)
++            .color_attachment_formats(self.formats.as_slice())
++            .depth_attachment_format(
++                self.depth
++                    .as_ref()
++                    .map_or(vk::Format::UNDEFINED, |t| t.attachment.format),
++            )
++            .stencil_attachment_format(
++                self.stencil
++                    .as_ref()
++                    .map_or(vk::Format::UNDEFINED, |t| t.attachment.format),
++            )
++            .rasterization_samples(self.samples)
++    }
++
++    /// Begin dynamic rendering. Only the final store of an uninterrupted pass
++    /// recorded in a secondary can omit memoryless stores.
++    ///
++    /// # Safety
++    ///
++    /// As [`Self::begin`]. A secondary must inherit the pass's formats and sample count.
++    pub(crate) unsafe fn begin_dynamic(
++        &self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        resumed: bool,
++        flags: vk::RenderingFlags,
++        discard: DiscardMask,
++    ) {
++        let info = |t: &Target, skip: bool, load: bool| {
++            let info = t.info(load);
++            if skip && info.store_op == vk::AttachmentStoreOp::STORE {
++                info.store_op(vk::AttachmentStoreOp::DONT_CARE)
++            } else {
++                info
++            }
++        };
+         // `check` refuses a pass of more.
+         let mut colors = [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
+         let count = self.colors.len() + self.planes.len();
+         let targets = (self.colors.iter().map(Option::as_ref)).chain(self.planes.iter().map(Some));
+-        for (info, target) in colors.iter_mut().zip(targets) {
++        for (i, (slot, target)) in colors.iter_mut().zip(targets).enumerate() {
+             if let Some(target) = target {
+-                *info = target.info(resumed);
++                *slot = info(target, i < self.colors.len() && discard.color(i), resumed);
+             }
+         }
+         let apart = self.clears_apart && !resumed;
+@@ -1628,8 +1785,14 @@ impl Pass {
+             // SAFETY: as the caller states.
+             unsafe { self.clear_apart(device, command) };
+         }
+-        let depth = self.depth.as_ref().map(|t| t.info(resumed || apart));
+-        let stencil = self.stencil.as_ref().map(|t| t.info(resumed || apart));
++        let depth = self
++            .depth
++            .as_ref()
++            .map(|t| info(t, discard.depth, resumed || apart));
++        let stencil = self
++            .stencil
++            .as_ref()
++            .map(|t| info(t, discard.stencil, resumed || apart));
+         let area = align_render_area(
+             self.render_area,
+             vk::Extent2D {
+@@ -1639,6 +1802,7 @@ impl Pass {
+             self.reach,
+         );
+         let mut info = vk::RenderingInfo::default()
++            .flags(flags)
+             .render_area(area)
+             .layer_count(self.layers)
+             .color_attachments(&colors[..count]);
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index fd350030ba6f2cf67fed681f1d0085ee499eb878..e2caa6021fdbb6a74e412d7af84c004136a318bb 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -3,7 +3,7 @@
+ //! Bottom-to-bottom intervals include stalls on earlier work. A render interval includes every
+ //! interruption of that encoder. No extra submission, render-pass split or blocking readback.
+ use crate::device::Core;
+-use crate::pass::{Pass, RenderPassDescriptor};
++use crate::pass::{DiscardMask, Pass, RenderPassDescriptor};
+ use crate::{readback, times};
+ use ash::vk;
+ use std::fmt::Write;
+@@ -143,10 +143,20 @@ impl Trace {
+         });
+     }
+ 
+-    /// Colour slots whose final store changed to DONT_CARE, decided at encoder end.
+-    pub(crate) fn discard(&mut self, mask: u32) {
+-        if self.open && mask != 0 {
+-            let _ = write!(self.spans.last_mut().unwrap().label, "~{mask:x}");
++    /// Attachments whose final store changed to DONT_CARE, decided at encoder end.
++    pub(crate) fn discard(&mut self, mask: DiscardMask) {
++        if self.open && !mask.is_empty() {
++            let label = &mut self.spans.last_mut().unwrap().label;
++            let _ = write!(label, "~{:x}", mask.colors);
++            if mask.depth || mask.stencil {
++                label.push(':');
++                if mask.depth {
++                    label.push('d');
++                }
++                if mask.stencil {
++                    label.push('s');
++                }
++            }
+         }
+     }
+ 
+@@ -252,3 +262,73 @@ fn completed_passes_do_not_need_calibration() {
+     assert!(line.starts_with("m2v-passes start=4 ns=91 "));
+     assert!(trace.line(None, None, 0, |_| unreachable!()).is_none());
+ }
++
++#[test]
++fn discard_label_reports_colour_depth_and_stencil_bits() {
++    let cases = [
++        (DiscardMask::EMPTY, "R"),
++        (
++            DiscardMask {
++                colors: 0b10,
++                depth: false,
++                stencil: false,
++            },
++            "R~2",
++        ),
++        (
++            DiscardMask {
++                colors: 0x1,
++                depth: true,
++                stencil: false,
++            },
++            "R~1:d",
++        ),
++        (
++            DiscardMask {
++                colors: 0x1d,
++                depth: false,
++                stencil: false,
++            },
++            "R~1d",
++        ),
++        (
++            DiscardMask {
++                colors: 0,
++                depth: true,
++                stencil: false,
++            },
++            "R~0:d",
++        ),
++        (
++            DiscardMask {
++                colors: 0,
++                depth: false,
++                stencil: true,
++            },
++            "R~0:s",
++        ),
++        (
++            DiscardMask {
++                colors: 0b101,
++                depth: true,
++                stencil: true,
++            },
++            "R~5:ds",
++        ),
++    ];
++    for (mask, expected) in cases {
++        let mut trace = Trace {
++            pool: vk::QueryPool::null(),
++            recording: 0,
++            committed: 0,
++            spans: vec![Span {
++                label: "R".into(),
++                interrupts: 0,
++            }],
++            open: true,
++            truncated: false,
++        };
++        trace.discard(mask);
++        assert_eq!(trace.spans[0].label, expected);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 959236a9a07d4790ebc9a0f5e10e50a741a8f232..decca507f3b0c9c698f434f7a0c5d4fe834e0547 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1489,7 +1489,7 @@ pub struct RenderCommandEncoder {
+     pass: Loan<Pass>,
+     /// The command buffer the pass records into, a secondary while a resolve's stores can wait.
+     command: vk::CommandBuffer,
+-    /// The transient multisample sources may be discarded if the pass ends uninterrupted.
++    /// The memoryless stores that can be omitted if the pass ends uninterrupted.
+     discard: crate::pass::DiscardMask,
+     /// The first rendering's draws are recording in a secondary.
+     secondary: bool,
+@@ -5327,6 +5327,9 @@ impl RenderCommandEncoder {
+             self.rendering();
+         }
+         let objects = self.general_depth(&moves)?;
++        // Begin the primary with the original layouts before changing
++        // any of them for the rendering that follows the barrier.
++        self.execute_secondary(false);
+         let mut images: Vec<vk::ImageMemoryBarrier2> = Vec::new();
+         // One an earlier pass left in the feedback layout, in which this one renders it, moves
+         // nowhere: its first read is ordered behind the pass's draws and its clear, as a move is.
+@@ -7151,13 +7154,19 @@ impl RenderCommandEncoder {
+         if !self.begun && !self.discard.is_empty() && !generated {
+             // The pass's first barrier goes into the primary, ahead of the rendering.
+             self.flush_away();
+-            let objects = self
+-                .pass
+-                .objects
+-                .as_ref()
+-                .expect("a pass with discardable stores");
+-            let inheritance = objects.inheritance();
+-            if let Some(secondary) = self.building().secondary(&inheritance)? {
++            let secondary = if let Some(objects) = &self.pass.objects {
++                let inheritance = objects.inheritance();
++                self.building().secondary(&inheritance)?
++            } else {
++                let mut rendering = self.pass.inheritance_rendering();
++                let inheritance =
++                    vk::CommandBufferInheritanceInfo::default().push_next(&mut rendering);
++                self.building
++                    .as_deref_mut()
++                    .expect("the encoder is recording")
++                    .secondary(&inheritance)?
++            };
++            if let Some(secondary) = secondary {
+                 self.command = secondary;
+                 self.secondary = true;
+             }
+@@ -10389,28 +10398,32 @@ impl RenderCommandEncoder {
+         self.secondary = false;
+         let device = &self.core.device;
+         if ready {
+-            let objects = self
+-                .pass
+-                .objects
+-                .as_ref()
+-                .expect("a pass with discardable stores");
+-            // SAFETY: the primary is outside rendering. The secondary inherited this pass
+-            // and framebuffer. The command buffer keeps the objects until retirement.
+-            let discarded = unsafe {
+-                objects.execute(
+-                    device,
+-                    primary,
+-                    &self.pass,
+-                    secondary,
+-                    if finished {
+-                        self.discard
+-                    } else {
+-                        crate::pass::DiscardMask::EMPTY
+-                    },
+-                )
++            let mask = if finished {
++                self.discard
++            } else {
++                crate::pass::DiscardMask::EMPTY
++            };
++            let discarded = if let Some(objects) = &self.pass.objects {
++                // SAFETY: the primary is outside rendering. The secondary inherited this pass
++                // and framebuffer. The command buffer keeps the objects until retirement.
++                unsafe { objects.execute(device, primary, &self.pass, secondary, mask) }
++            } else {
++                // SAFETY: the primary is outside rendering. The ended secondary inherits the
++                // dynamic pass's attachment formats, view mask and sample count.
++                unsafe {
++                    self.pass.begin_dynamic(
++                        device,
++                        primary,
++                        false,
++                        vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS,
++                        mask,
++                    );
++                    device.cmd_execute_commands(primary, &[secondary]);
++                }
++                mask
+             };
+             if let Some(trace) = self.building().pass_trace() {
+-                trace.discard(u32::from(discarded.colors));
++                trace.discard(discarded);
+             }
+         } else {
+             // SAFETY: the same primary, recording inline. Commit will report the failed end.
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index a6b1e104a2dfcc8f14d4a8563cab9fe287d4f96b..c68e638261d4bab55709b283cecc29e4ac9b7e11 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -68,9 +68,7 @@ use crate::counters::Gauge;
+ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use crate::last_used::LastUsed;
+-use crate::pass::{
+-    DiscardMask, LoadAction, Pass, RenderPassDescriptor, Resolve, StoreAction, Target,
+-};
++use crate::pass::{DiscardMask, Pass, RenderPassDescriptor, Resolve, StoreAction, Target};
+ use crate::reaper::{Free, Job};
+ use crate::texture::{Attachment, AttachmentView};
+ use ash::vk;
+@@ -778,6 +776,10 @@ impl Shape {
+         self.attachments.iter().map(|a| a.store).collect()
+     }
+ 
++    pub(crate) fn stencil_stores(&self) -> Vec<vk::AttachmentStoreOp> {
++        self.attachments.iter().map(|a| a.stencil_store).collect()
++    }
++
+     /// Each attachment's load and its stencil load.
+     pub(crate) fn loads(&self) -> Vec<(vk::AttachmentLoadOp, vk::AttachmentLoadOp)> {
+         (self.attachments.iter())
+@@ -843,76 +845,9 @@ pub(crate) fn transient_resolve(pass: &Pass, descriptor: &RenderPassDescriptor)
+             })
+ }
+ 
+-/// Colour passes with persistent output (stored directly or resolved) and discardable memoryless
+-/// attachments (`DontCare`, or `MultisampleResolve` whose resolve target is stored directly).
+-/// Exclude visibility queries, late stores, internal copies, depth/stencil, layered rendering and
+-/// extra planes. An interrupted encoder must retain every attachment in memory until resumed draws
+-/// finish.
+-fn scratch(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
+-    if pass.layers != 1
+-        || !pass.planes.is_empty()
+-        || pass.depth.is_some()
+-        || pass.stencil.is_some()
+-        || desc.visibility_result_buffer.is_some()
+-    {
+-        return 0;
+-    }
+-    let mut stored = false;
+-    let mut mask = 0;
+-    for (i, target) in pass.colors.iter().enumerate() {
+-        let Some(t) = target else { continue };
+-        let a = &desc.color_attachments[i];
+-        if t.stand_in.is_some() || t.ycbcr.is_some() {
+-            return 0;
+-        }
+-        match a.store_action {
+-            StoreAction::Store => {
+-                if t.resolve.is_some() || a.resolve_texture.is_some() {
+-                    return 0;
+-                }
+-                stored = true;
+-            }
+-            StoreAction::DontCare => {
+-                if t.resolve.is_some() || a.resolve_texture.is_some() {
+-                    return 0;
+-                }
+-                if matches!(a.load_action, LoadAction::Clear | LoadAction::DontCare)
+-                    && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
+-                {
+-                    mask |= 1 << i;
+-                }
+-            }
+-            StoreAction::MultisampleResolve => {
+-                let (Some(resolve), Some(_)) = (t.resolve.as_deref(), a.resolve_texture.as_ref())
+-                else {
+-                    return 0;
+-                };
+-                if resolve.stand_in.is_some() || resolve.copy.is_some() {
+-                    return 0;
+-                }
+-                stored = true;
+-                if matches!(a.load_action, LoadAction::Clear | LoadAction::DontCare)
+-                    && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
+-                {
+-                    mask |= 1 << i;
+-                }
+-            }
+-            _ => return 0,
+-        }
+-    }
+-    if stored {
+-        mask
+-    } else {
+-        0
+-    }
+-}
+-
+ /// Include every source of a transient resolve as before. A pass with just some
+ /// memoryless scratch discards only the attachments that do not need to persist.
+ pub(crate) fn discarded(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
+-    if pass.objects.is_none() {
+-        return DiscardMask::EMPTY;
+-    }
+     if transient_resolve(pass, desc) {
+         let mut colors = 0;
+         for (i, slot) in pass.colors.iter().enumerate() {
+@@ -926,9 +861,13 @@ pub(crate) fn discarded(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask
+             stencil: pass.stencil.is_some(),
+         };
+     }
+-    DiscardMask {
+-        colors: scratch(pass, desc) as u8,
+-        ..DiscardMask::EMPTY
++    let mask = crate::pass::discardable(pass, desc);
++    // Keep an ordinary colour pass that can upgrade to inputs inline when
++    // the only stores at stake belong to depth and stencil.
++    if mask.colors == 0 && pass.objects.as_ref().is_some_and(|o| o.deferred_inputs) {
++        DiscardMask::EMPTY
++    } else {
++        mask
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index 3c12132bb2fe41edded97e8d3b2cc3008ba137e5..4357e93100100b99d495c0a814e8c6efe75f1d07 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -126,9 +126,6 @@ mod on_device {
+         let step = pipeline(tag.function("mli_tag_step").unwrap());
+         let fold = pipeline(fold.function("exf2_fetch_unwritten").unwrap());
+         each_device(|name, _, device| {
+-            if device.core().capabilities.feedback_loop {
+-                return;
+-            }
+             device.grant_indices(IndexClass::Texture, 4096, 2).unwrap();
+             let output = readable(&device, format, 1, 4096);
+             let mut td = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
+@@ -214,9 +211,6 @@ mod on_device {
+         let mut pd = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+         pd.raster_sample_count = 4;
+         each_device(|name, _, device| {
+-            if device.core().capabilities.feedback_loop {
+-                return;
+-            }
+             let drawn = state(name, &device, &pd);
+             let mut td = TextureDescriptor::new(
+                 TextureType::Type2DMultisample,
+@@ -297,6 +291,193 @@ mod on_device {
+         });
+     }
+ 
++    /// A pass with `Memoryless` depth and stencil attachments defers their stores on both dynamic
++    /// rendering and render pass object paths, survives 0, 1, and 2 rendering interruptions with
++    /// intact depth and stencil contents, and downgrades on late store action changes, `Unknown`,
++    /// or `Load`.
++    #[test]
++    fn depth_and_stencil_memoryless_stores_survive_interruptions() {
++        use crate::tests::draw::on_device::{
++            descriptor, examples, read, state, target as shared_target, texels, vertices, BLACK,
++            BLUE, SIDE,
++        };
++        use crate::{
++            CompareFunction, CullMode, DepthStencilDescriptor, LoadAction, PrimitiveType,
++            RenderPassDescriptor, StencilOperation, StoreAction,
++        };
++        let library = examples();
++        let mut pd = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        pd.depth_format = Some(PixelFormat::Depth32FloatStencil8);
++        pd.stencil_format = Some(PixelFormat::Depth32FloatStencil8);
++        each_device(|name, _, device| {
++            let drawn = state(name, &device, &pd);
++            let output = shared_target(
++                &device,
++                PixelFormat::RGBA8Unorm,
++                TextureUsage::RENDER_TARGET,
++            );
++            let mut dsd_tex = TextureDescriptor::new(
++                TextureType::Type2D,
++                PixelFormat::Depth32FloatStencil8,
++                SIDE,
++                SIDE,
++            );
++            dsd_tex.usage = TextureUsage::RENDER_TARGET;
++            dsd_tex.storage_mode = StorageMode::Memoryless;
++            let memoryless_ds = device.new_texture_for_views(&dsd_tex).unwrap();
++            dsd_tex.storage_mode = StorageMode::Private;
++            let persistent_ds = device.new_texture_for_views(&dsd_tex).unwrap();
++
++            // First draw writes depth and replaces stencil with 0x55 in the top half.
++            let mut mark = DepthStencilDescriptor::default();
++            mark.depth_compare_function = CompareFunction::LessEqual;
++            mark.depth_write_enabled = true;
++            for face in [&mut mark.front_face_stencil, &mut mark.back_face_stencil] {
++                face.depth_stencil_pass_operation = StencilOperation::Replace;
++            }
++            // Second draw passes only where depth equals the written depth and stencil equals 0x55.
++            let mut test = DepthStencilDescriptor::default();
++            test.depth_compare_function = CompareFunction::Equal;
++            test.depth_write_enabled = false;
++            for face in [&mut test.front_face_stencil, &mut test.back_face_stencil] {
++                face.stencil_compare_function = CompareFunction::Equal;
++            }
++            let mark = device.new_depth_stencil_state(&mark);
++            let test = device.new_depth_stencil_state(&test);
++
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let queue = device.new_command_queue(4).unwrap();
++
++            let mut pass = RenderPassDescriptor::default();
++            pass.color_attachments[0].texture = Some(output.clone());
++            pass.color_attachments[0].load_action = LoadAction::Clear;
++            pass.color_attachments[0].store_action = StoreAction::Store;
++            pass.depth_attachment.texture = Some(memoryless_ds.clone());
++            pass.depth_attachment.load_action = LoadAction::Clear;
++            pass.depth_attachment.store_action = StoreAction::DontCare;
++            pass.stencil_attachment.texture = Some(memoryless_ds.clone());
++            pass.stencil_attachment.load_action = LoadAction::Clear;
++            pass.stencil_attachment.store_action = StoreAction::DontCare;
++
++            // The default lazy input-attachment path stays inline for a
++            // depth/stencil-only mask. Exercise its output before forcing
++            // eager pass selection for the deferred-store checks.
++            let mut checked = crate::pass::Pass::default();
++            checked.check(device.core(), &pass).unwrap();
++            let lazy = !device.core().capabilities.feedback_loop
++                && crate::render_pass::begun(device.core(), &checked, true)
++                    .unwrap()
++                    .deferred_inputs;
++            for (prefer, interrupts) in [(false, 0), (true, 0), (true, 1), (true, 2)] {
++                pass.prefer_own_inputs = prefer;
++                let command = queue.command_buffer().unwrap();
++                let mut encoder = command.render_command_encoder(&pass).unwrap();
++                assert_eq!(
++                    encoder.stores_deferred(),
++                    prefer || !lazy,
++                    "{name}: deferred at begin"
++                );
++                encoder.set_cull_mode(CullMode::None);
++                encoder.set_render_pipeline_state(&drawn).unwrap();
++                encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
++                encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
++                encoder.set_stencil_reference_value(0x55);
++                encoder.set_depth_stencil_state(Some(&mark)).unwrap();
++                // Draw 0: top half green, marks depth + stencil = 0x55.
++                encoder
++                    .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .unwrap();
++                if interrupts >= 1 {
++                    encoder.interrupt_for_test().unwrap();
++                    assert!(!encoder.stores_deferred(), "{name}: flushed on interrupt 1");
++                }
++                if interrupts >= 2 {
++                    // Re-draw top half green before second interruption to verify repeated resumes.
++                    encoder
++                        .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                        .unwrap();
++                    encoder.interrupt_for_test().unwrap();
++                    assert!(!encoder.stores_deferred(), "{name}: flushed on interrupt 2");
++                }
++                // Draw 1: full screen blue, passes only where depth & stencil match Draw 0 (top half).
++                encoder.set_depth_stencil_state(Some(&test)).unwrap();
++                encoder
++                    .draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
++                    .unwrap();
++                encoder.end_encoding();
++                ran(name, &command);
++                let expected = texels(|_, y| if y < SIDE / 2 { BLUE } else { BLACK });
++                assert_eq!(
++                    read(&output, 4),
++                    expected,
++                    "{name}: depth+stencil with {interrupts} interruptions"
++                );
++            }
++
++            pass.prefer_own_inputs = true;
++            // Late depth/stencil store action updates, Unknown, and Load must downgrade deferral.
++            let command = queue.command_buffer().unwrap();
++            let mut encoder = command.render_command_encoder(&pass).unwrap();
++            assert!(encoder.stores_deferred());
++            encoder.set_depth_store_action(StoreAction::Store).unwrap();
++            assert!(!encoder.stores_deferred());
++            encoder.end_encoding();
++
++            let mut encoder = command.render_command_encoder(&pass).unwrap();
++            assert!(encoder.stores_deferred());
++            encoder
++                .set_stencil_store_action(StoreAction::Store)
++                .unwrap();
++            assert!(!encoder.stores_deferred());
++            encoder.end_encoding();
++
++            pass.depth_attachment.store_action = StoreAction::Unknown;
++            pass.stencil_attachment.store_action = StoreAction::Unknown;
++            let encoder = command.render_command_encoder(&pass).unwrap();
++            assert!(!encoder.stores_deferred());
++            encoder.end_encoding();
++
++            pass.depth_attachment.store_action = StoreAction::DontCare;
++            pass.depth_attachment.load_action = LoadAction::Load;
++            pass.stencil_attachment.store_action = StoreAction::DontCare;
++            pass.stencil_attachment.load_action = LoadAction::Load;
++            let encoder = command.render_command_encoder(&pass).unwrap();
++            assert!(!encoder.stores_deferred());
++            encoder.end_encoding();
++
++            // Persistent depth/stencil with DontCare does not defer by itself, whereas a memoryless
++            // colour attachment alongside persistent depth/stencil still defers colour stores.
++            pass.depth_attachment.texture = Some(persistent_ds.clone());
++            pass.depth_attachment.load_action = LoadAction::Clear;
++            pass.depth_attachment.store_action = StoreAction::DontCare;
++            pass.stencil_attachment.texture = Some(persistent_ds);
++            pass.stencil_attachment.load_action = LoadAction::Clear;
++            pass.stencil_attachment.store_action = StoreAction::DontCare;
++            let encoder = command.render_command_encoder(&pass).unwrap();
++            assert!(!encoder.stores_deferred());
++            encoder.end_encoding();
++
++            let mut scratch =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
++            scratch.usage = TextureUsage::RENDER_TARGET;
++            scratch.storage_mode = StorageMode::Memoryless;
++            pass.color_attachments[1].texture =
++                Some(device.new_texture_for_views(&scratch).unwrap());
++            pass.color_attachments[1].load_action = LoadAction::Clear;
++            pass.color_attachments[1].store_action = StoreAction::DontCare;
++            let mut checked = crate::pass::Pass::default();
++            checked.check(device.core(), &pass).unwrap();
++            let mixed = crate::pass::discardable(&checked, &pass);
++            assert_eq!(mixed.colors, 1 << 1);
++            assert!(!mixed.depth && !mixed.stencil);
++            let encoder = command.render_command_encoder(&pass).unwrap();
++            assert!(encoder.stores_deferred());
++            encoder.end_encoding();
++            ran(name, &command);
++        });
++    }
++
+     #[test]
+     fn every_device_fails_a_memoryless_texture_s_blits_refuses_its_views_and_runs_the_rest() {
+         each_device(|name, _, device| {
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+index 018a9eeb745f43c6aa58d88b51817111c9710b32..2b84e33b9de16ed90923f9b501e5b22f7f1c8010 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+@@ -497,7 +497,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
+     ("render_encoder.rs", "store_converted", Ordered::Marked),
+     ("visibility.rs", "write", Ordered::Marked),
+     // The pass's own rendering: each function that ends one is a row of `ENDS`.
+-    ("pass.rs", "begin", Ordered::Caller),
++    ("pass.rs", "begin_dynamic", Ordered::Caller),
+     // Its depth and stencil clears alone, whose images the end of its own rendering notes.
+     ("pass.rs", "clear_apart", Ordered::Caller),
+     // Copies of textures over buffers, between two barriers of `over::record`.
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index ae6149d82197efd6292b89e9cdcbed63b664ee48..b256a0e561f4288a81e8408c8d5492cfeb820a9e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -18,6 +18,7 @@
+ //! - While one thread's pass waits for the driver to make its render pass object or its
+ //!   framebuffer, another thread's pass whose own are kept begins, runs and completes.
+ 
++use crate::pass::DiscardMask;
+ use crate::render_pass::{Form, Shape};
+ use ash::vk;
+ 
+@@ -136,7 +137,7 @@ fn optional_stores_only_change_the_selected_colour_descriptions() {
+     let skip = vk::AttachmentStoreOp::DONT_CARE;
+     for inputs in [0, 0b1101] {
+         let initial = Shape::of(&form, inputs);
+-        let final_pass = initial.discarding(crate::pass::DiscardMask {
++        let final_pass = initial.discarding(DiscardMask {
+             colors: 0b1100,
+             ..Default::default()
+         });
+@@ -157,7 +158,7 @@ fn optional_stores_for_multisample_resolve_keep_the_resolve_store() {
+     let skip = vk::AttachmentStoreOp::DONT_CARE;
+     for inputs in [0, 1] {
+         let initial = Shape::of(&form, inputs).with_resolve(0);
+-        let final_pass = initial.discarding(crate::pass::DiscardMask {
++        let final_pass = initial.discarding(DiscardMask {
+             colors: 1,
+             ..Default::default()
+         });
+@@ -172,6 +173,55 @@ fn optional_stores_for_multisample_resolve_keep_the_resolve_store() {
+     }
+ }
+ 
++#[test]
++fn optional_stores_update_depth_and_stencil_independently() {
++    let mut form = form(&[A, B], D, D);
++    form.samples = vk::SampleCountFlags::TYPE_1;
++    let store = vk::AttachmentStoreOp::STORE;
++    let skip = vk::AttachmentStoreOp::DONT_CARE;
++    for inputs in [0, 8] {
++        let initial = Shape::of(&form, inputs);
++        assert!(initial.stores() == [store, store, store]);
++        assert!(initial.stencil_stores() == [skip, skip, store]);
++
++        let depth_only = initial.discarding(DiscardMask {
++            colors: 0,
++            depth: true,
++            stencil: false,
++        });
++        assert!(initial != depth_only);
++        assert!(initial.references() == depth_only.references());
++        assert!(initial.loads() == depth_only.loads());
++        assert!(initial.can_separate_stores() == depth_only.can_separate_stores());
++        assert!(depth_only.stores() == [store, store, skip]);
++        assert!(depth_only.stencil_stores() == [skip, skip, store]);
++
++        let stencil_only = initial.discarding(DiscardMask {
++            colors: 0,
++            depth: false,
++            stencil: true,
++        });
++        assert!(initial != stencil_only);
++        assert!(initial.references() == stencil_only.references());
++        assert!(initial.loads() == stencil_only.loads());
++        assert!(initial.can_separate_stores() == stencil_only.can_separate_stores());
++        assert!(stencil_only.stores() == [store, store, store]);
++        assert!(stencil_only.stencil_stores() == [skip, skip, skip]);
++
++        let color_and_both = initial.discarding(DiscardMask {
++            colors: 0b10,
++            depth: true,
++            stencil: true,
++        });
++        assert!(initial != color_and_both);
++        assert!(initial.references() == color_and_both.references());
++        assert!(initial.loads() == color_and_both.loads());
++        assert!(initial.can_separate_stores() == color_and_both.can_separate_stores());
++        assert!(color_and_both.stores() == [store, skip, skip]);
++        assert!(color_and_both.stencil_stores() == [skip, skip, skip]);
++    }
++}
++
+ #[test]
+ fn the_begin_again_loads_everything() {
+     for inputs in [0, 8] {
+diff --git a/crates/metal2vulkan-runtime/src/tests/transient_resolve.rs b/crates/metal2vulkan-runtime/src/tests/transient_resolve.rs
+index c87160063415aaec89b011b354e3215b772f274b..bbf13753b2ce45041f71bb271020529b8aec4567 100644
+--- a/crates/metal2vulkan-runtime/src/tests/transient_resolve.rs
++++ b/crates/metal2vulkan-runtime/src/tests/transient_resolve.rs
+@@ -993,8 +993,28 @@ fn a_transient_resolve_with_scratch_depth_and_stencil_can_discard_only_at_the_en
+                         begin("inline", "load", "store"),
+                     ],
+                     LateDepth | LateStencil => vec![begin("secondary", "clear", "store")],
+-                    StoreDepth | StoreStencil | UnknownDepth | PrivateDepth => {
+-                        vec![begin("inline", "clear", "store")]
++                    UnknownDepth => vec![begin("inline", "clear", "store")],
++                    StoreDepth | StoreStencil | PrivateDepth => {
++                        // Keep the requested aspect and any private attachment. The
++                        // memoryless colour and remaining scratch need no final store.
++                        let z_load = if depth { "clear" } else { "load" };
++                        let z = if !depth {
++                            "none"
++                        } else if case == StoreStencil {
++                            "discard"
++                        } else {
++                            "store"
++                        };
++                        let s = if !stencil && combined {
++                            "none"
++                        } else if case == StoreStencil {
++                            "store"
++                        } else {
++                            "discard"
++                        };
++                        vec![format!(
++                            "secondary clear/discard {z_load}/{z}/{s} any/store"
++                        )]
+                     }
+                 };
+                 println!("{what}: {begins:?}");

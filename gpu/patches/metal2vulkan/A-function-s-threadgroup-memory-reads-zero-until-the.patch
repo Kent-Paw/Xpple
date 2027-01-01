@@ -1,0 +1,794 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E8=8C=97=E8=8F=A1?= <zheyzxm@gmail.com>
+Date: Wed, 16 Dec 2026 21:20:42 +0900
+Subject: [PATCH] A function's threadgroup memory reads zero until the program
+ writes it, by a null initializer of each Workgroup variable. ARM's driver
+ writes those zeros far more slowly than the kernels that need them run: on a
+ Mali-G925 (vivo X200 Pro mini, v1.r54p2) about 140 us of a shader core for
+ the 11 KiB of one threadgroup of 400 threads. iOS's blurs are such kernels:
+ the median dispatch of the one that reads its source took 571 us, of the one
+ that downsamples 106 us, and 8 of the 39 kernels its system made had the
+ initializer.
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A kernel's entry now begins with its threads writing the zeros, each the
+elements `thread, thread + threads, ...` of the arena and of each typed
+object, and one workgroup barrier. The variables have no initializer. Every
+thread runs it, the ones a partial threadgroup or a flat grid returns
+before the body among them. The same two kernels take 43 and 25 us, the
+dispatches of one animation 363 ms where they took 3991 ms. Object, mesh
+and tile functions keep the initializer.
+
+On that device, on iDroid 0.8's series, 11 of the runtime's device tests
+failed before and passed with this change alone: kernels that pass
+threadgroup data from one SIMD-group to another through a barrier, or that
+run at a threadgroup size given to them, read other values than their
+threads had written. Why the driver's initializer does that is not known.
+
+The zeros are the same, so Metal's answers are: the interpreter's cases of
+engine_zeroed_threadgroup read them in both dispatch orders. A kernel with
+threadgroup memory now holds a loop and a barrier of its own, which its
+stats count; the tests that count them say so. The tests that knew the
+program's threadgroup memory by its null initializer know it by the
+threads' zeros too, and leave those stores out of the accesses they check.
+
+SEMANTICS_VERSION 2524 -> 2525: every kernel with threadgroup memory emits
+other words.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: 茗菡 <zheyzxm@gmail.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-air/src/error.rs          |   4 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/src/lower/access/local.rs | 103 ++++++++++++++++--
+ crates/metal2vulkan/src/lower/dispatch.rs     |  11 +-
+ .../metal2vulkan/src/lower/dispatch/tests.rs  |   2 +-
+ crates/metal2vulkan/src/lower/emit.rs         |   2 +
+ crates/metal2vulkan/src/pipeline/artifact.rs  |   3 +-
+ .../metal2vulkan/src/tests/engine_dispatch.rs |  12 +-
+ .../src/tests/engine_opencl_mode.rs           |  13 ++-
+ crates/metal2vulkan/src/tests/engine_simd.rs  |   7 +-
+ .../src/tests/engine_simd_emulated.rs         |   7 +-
+ .../src/tests/engine_threadgroup_extent.rs    |  19 +++-
+ .../src/tests/engine_threadgroup_floats.rs    |   6 +-
+ .../src/tests/engine_threadgroup_in_range.rs  |  84 +++++++++++---
+ .../src/tests/engine_zeroed_threadgroup.rs    |  28 +++--
+ docs/API.md                                   |   9 +-
+ docs/REFUSALS.md                              |   2 +-
+ 17 files changed, 242 insertions(+), 72 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/error.rs b/crates/metal2vulkan-air/src/error.rs
+index df78e3eb878cc48d97a141933bcffe81233d427f..a187d65bb2a5cd8e5c6ea71c376947e7d95e3416 100644
+--- a/crates/metal2vulkan-air/src/error.rs
++++ b/crates/metal2vulkan-air/src/error.rs
+@@ -757,8 +757,8 @@ pub enum Feature {
+     /// Threadgroup memory above the device limit.
+     ThreadgroupMemorySize,
+     /// Threadgroup memory that reads zero until the program writes it, on
+-    /// `Device::from_queries`' profile: a null initializer of each `Workgroup` variable that holds
+-    /// it, which needs `shaderZeroInitializeWorkgroupMemory`.
++    /// `Device::from_queries`' profile without `shaderZeroInitializeWorkgroupMemory`, which a null
++    /// initializer of each `Workgroup` variable that holds it needs.
+     ZeroedThreadgroupMemory,
+     /// `coherent(device)` accesses (Vulkan memory model).
+     CoherentMemory,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 1032f6073a0cb13c41cf87b1ec47b37fbdc82319..1308fa221206c02b9b0d51f80b9947111f25e768 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -58,7 +58,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2719;
++pub const SEMANTICS_VERSION: u32 = 2720;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index a290806d10f9bcc12f6ca12527b03b05f81d6f3f..b21dd438e05a0167093730001949ae1c414d80a5 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -547,10 +547,13 @@ pub struct LocalPlan {
+     pub typed: Vec<TypedObject>,
+     /// Each typed object's position in `typed`, so a use finds it in one search, not a scan.
+     pub positions: BTreeMap<Home, u32>,
+-    /// Whether the threadgroup arena's array and every typed threadgroup object are declared with
+-    /// a null initializer, so the function's threadgroup memory reads zero until it writes it
+-    /// ([`zero_threadgroup`]).
++    /// Whether the threadgroup arena's array and every typed threadgroup object start at zero, so
++    /// the function's threadgroup memory reads zero until it writes it ([`zero_threadgroup`]): by a
++    /// null initializer, unless `zeroed_by_threads`.
+     pub zeroed: bool,
++    /// With `zeroed`: the threadgroup's own threads write the zeros as it starts ([`emit_entry`]),
++    /// and its memory is declared with no initializer. A kernel's, a tile function's apart.
++    pub zeroed_by_threads: bool,
+ }
+ 
+ impl LocalPlan {
+@@ -799,8 +802,9 @@ fn count_and_init(
+     Ok((count, init))
+ }
+ 
+-/// Record that the function's threadgroup memory, a `Workgroup` variable, is declared with a null
+-/// initializer, so it starts at zero: `Unsupported{ZeroedThreadgroupMemory}` on a profile without
++/// Record that the function's threadgroup memory, a `Workgroup` variable, starts at zero, by a null
++/// initializer or, a kernel's, by its threads' writes ([`emit_entry`]):
++/// `Unsupported{ZeroedThreadgroupMemory}` on a profile without
+ /// `shaderZeroInitializeWorkgroupMemory`, which Vulkan requires of any initializer there.
+ fn zero_threadgroup(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     let feature = VkFeature::ShaderZeroInitializeWorkgroupMemory;
+@@ -811,7 +815,9 @@ fn zero_threadgroup(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+         )
+         .into());
+     }
+-    cx.families.access.local.zeroed = true;
++    let by_threads = cx.stage == Stage::Kernel && !super::tile::is_tile(cx);
++    let local = &mut cx.families.access.local;
++    (local.zeroed, local.zeroed_by_threads) = (true, by_threads);
+     Ok(())
+ }
+ 
+@@ -1359,7 +1365,11 @@ pub(crate) fn start_again(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) ->
+     let local = &decl.families.access.local;
+     let shared = |class: StorageClass| class == StorageClass::Workgroup;
+     let arena = local.tg.as_ref().map(|tg| &tg.decl);
+-    if arena.is_some() || local.starts.iter().any(|&(class, ..)| shared(class)) {
++    if cx.plan.families.access.local.zeroed_by_threads {
++        // Each round calls the kernel body, whose entry zeros the whole workgroup.
++        // Finish the previous round's accesses before those writes.
++        crate::lower::mesh::barrier(cx, fb)?;
++    } else if arena.is_some() || local.starts.iter().any(|&(class, ..)| shared(class)) {
+         let Some(kernel) = decl.families.dispatch.kernel.as_ref() else {
+             return Err(cx.fail("threadgroup memory started again outside a kernel"));
+         };
+@@ -1414,13 +1424,88 @@ pub(crate) fn start_again(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) ->
+     Ok(())
+ }
+ 
++/// The entry hook of `lower::emit` for a kernel whose threads zero its threadgroup memory
++/// (`LocalPlan::zeroed_by_threads`), ahead of every other: each thread writes its share of the
++/// zeros ([`zero_share`]) and waits for the threadgroup's other threads.
++///
++/// Every thread of the workgroup runs it, the ones that return before the function's body among
++/// them (a partial threadgroup's, `dispatch::emit_entry`), so every word is written, and its
++/// barrier stands in the entry function's own straight line. A null initializer means the same
++/// zeros, which a driver writes at its own cost: ARM's for Mali takes about 140 us of a shader
++/// core for the 11 KiB of one threadgroup of 400 threads (a Mali-G925, `r54p2`), many times what
++/// the kernel takes, where the threads' own writes take a few.
++pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
++    if !cx.plan.families.access.local.zeroed_by_threads {
++        return Ok(());
++    }
++    let decl: &crate::lower::emit::Declared = cx.decl;
++    let local = &decl.families.access.local;
++    let arena = local.tg.as_ref().and_then(|tg| tg.decl.global);
++    let shared = |(home, global): &(Home, GlobalId)| match home {
++        Home::Shared(_) => Some(*global),
++        _ => None,
++    };
++    let objects: Vec<GlobalId> = (arena.into_iter())
++        .chain(local.typed.iter().filter_map(shared))
++        .collect();
++    let Some(kernel) = decl.families.dispatch.kernel.as_ref() else {
++        return Err(cx.fail("a kernel's threadgroup memory without its declarations"));
++    };
++    let invocation = kernel.invocation(fb)?;
++    for object in objects {
++        zero_share(cx, fb, object, invocation)?;
++    }
++    crate::lower::mesh::barrier(cx, fb)
++}
++
++/// Write thread `thread`'s share of the zeros of `Workgroup` array `object` in a threadgroup of
++/// `threads` threads: its elements `thread`, `thread + threads` and so on, or, of an array of one
++/// array, that one's.
++fn zero_share<'c>(
++    cx: &mut EmitCx<'c>,
++    fb: &mut FunctionBuilder<'_>,
++    object: GlobalId,
++    (thread, threads): (SValue, SValue),
++) -> BResult<()> {
++    let array = |fb: &mut FunctionBuilder<'_>, ty| -> BResult<Option<_>> {
++        Ok(match *fb.module().types().get(ty)? {
++            SType::Array { elem, len, .. } => Some((elem, len)),
++            _ => None,
++        })
++    };
++    let ty = fb.module().global(object)?.pointee;
++    let Some((elem, len)) = array(fb, ty)? else {
++        return Err(cx.fail("threadgroup memory that is not an array"));
++    };
++    let inner = match cx.plan.families.access.local.typed.is_empty() {
++        true => None,
++        false => array(fb, elem)?,
++    };
++    let (elem, len) = inner.unwrap_or((elem, len));
++    let first = fb.u32_value(0)?;
++    let zero = fb.module().constant(Constant::Null { ty: elem })?;
++    let zero = fb.module().const_value(zero)?;
++    let len = fb.module().const_value(len)?;
++    let base = fb.module().global_value(object)?;
++    let coherence = crate::lower::sync::memory_model::coherence(cx.plan);
++    fb.strided(&mut (), (thread, threads), len, move |fb, _, at| {
++        let element = match inner {
++            Some(_) => fb.access_chain(base, &[first, at])?,
++            None => fb.access_chain(base, &[at])?,
++        };
++        let access = coherence.access(fb, MemAccess::default(), true)?;
++        fb.store(element, zero, access)
++    })
++}
++
+ /// Declare the arenas and typed objects the plan uses.
+ pub fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<LocalDecl> {
+     let p = &plan.families.access.local;
++    let null = p.zeroed && !p.zeroed_by_threads;
+     let mut typed = Vec::with_capacity(p.typed.len());
+     let mut starts = Vec::new();
+     for o in &p.typed {
+-        let (global, class, init) = declare_typed(mb, o, p.zeroed)?;
++        let (global, class, init) = declare_typed(mb, o, null)?;
+         typed.push((o.home, global));
+         if let (Some(init), true) = (init, o.thread || class == StorageClass::Workgroup) {
+             starts.push((class, global, init));
+@@ -1428,7 +1513,7 @@ pub fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<LocalDecl> {
+     }
+     Ok(LocalDecl {
+         tg: match &p.tg {
+-            Some(shape) => Some(arena::declare_threadgroup(mb, shape, p.zeroed)?),
++            Some(shape) => Some(arena::declare_threadgroup(mb, shape, null)?),
+             None => None,
+         },
+         private: match p.private {
+diff --git a/crates/metal2vulkan/src/lower/dispatch.rs b/crates/metal2vulkan/src/lower/dispatch.rs
+index be8bc3d0dbdc2b272535d6da8a761d5459d2a4cc..e96cc1fa1a6dcc339fcfdecfe45354961df83c60 100644
+--- a/crates/metal2vulkan/src/lower/dispatch.rs
++++ b/crates/metal2vulkan/src/lower/dispatch.rs
+@@ -995,7 +995,11 @@ pub fn declare(
+         return Ok(Declared::default());
+     };
+     Ok(Declared {
+-        kernel: Some(KernelDecl::declare(mb, dp)?),
++        kernel: Some(KernelDecl::declare(
++            mb,
++            dp,
++            plan.families.access.local.zeroed_by_threads,
++        )?),
+     })
+ }
+ 
+@@ -1228,7 +1232,7 @@ impl KernelDecl {
+     /// when the plan needs them), its `WorkgroupSize`, and the Vulkan builtins its builtins read.
+     /// The constants' defaults are a local size of 1 and one region; the planner writes the real
+     /// values.
+-    pub fn declare(mb: &mut ModuleBuilder, dp: &DispatchPlan) -> BResult<KernelDecl> {
++    pub fn declare(mb: &mut ModuleBuilder, dp: &DispatchPlan, zero: bool) -> BResult<KernelDecl> {
+         let u32_ = mb.uint_ty(32)?;
+         let uvec3 = mb.ty(Type::Vector { elem: u32_, len: 3 })?;
+         let keys = dp.keys;
+@@ -1265,7 +1269,8 @@ impl KernelDecl {
+         let flat = dp.local_size == LocalSizeForm::Flat;
+         // A grid tile counts by `LocalInvocationIndex` in either form, and a deep
+         // threadgroup's position is unflattened from it.
+-        let index = (needs.lin && (!flat || dp.grid_edge))
++        let index = zero
++            || (needs.lin && (!flat || dp.grid_edge))
+             || (needs.local_pos && deep.is_some())
+             || dp.private_arena;
+         let subgroups = needs.lin && flat && !dp.grid_edge;
+diff --git a/crates/metal2vulkan/src/lower/dispatch/tests.rs b/crates/metal2vulkan/src/lower/dispatch/tests.rs
+index 75811609dfa8b2e28205f525a9b6330a125a0e6d..11cab41359f49ae33c0cba9fbbd24c4931aefa1e 100644
+--- a/crates/metal2vulkan/src/lower/dispatch/tests.rs
++++ b/crates/metal2vulkan/src/lower/dispatch/tests.rs
+@@ -49,7 +49,7 @@ fn plan(form: LocalSizeForm, multi_region: bool) -> DispatchPlan {
+ /// invocation is live ([`KernelDecl::live`]).
+ fn module(dp: &DispatchPlan) -> TypedModule {
+     let mut mb = ModuleBuilder::new();
+-    let decl = KernelDecl::declare(&mut mb, dp).expect("declare");
++    let decl = KernelDecl::declare(&mut mb, dp, false).expect("declare");
+     let u32_ = mb
+         .ty(Type::Int {
+             width: 32,
+diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
+index 8e87b8b30f5a82090cd0809f61c3a1d833d68a7b..63de5093edd4005e185f4e2cf0b30e8e1dedb0d6 100644
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -1667,6 +1667,8 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
+                 .begin_hooks(&fb)
+                 // The push fields, the floor's tail folded into them (`EmitCx::fold_tail`).
+                 .and_then(|()| em.cx.load_push_fields(&mut fb))
++                // A kernel's threadgroup memory starts at zero, which its threads write first.
++                .and_then(|()| access::local::emit_entry(&mut em.cx, &mut fb))
+                 .and_then(|()| dispatch::emit_entry(&mut em.cx, &mut fb))
+                 // What the invocation draws before any hook reads an index.
+                 .and_then(|()| stage_io::emit_draw_entry(&mut em.cx, &mut fb))
+diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
+index bccde008896db7da6104380659d76ac364147974..3d798a83b08fe8e7128a4596bcb587fab3759730 100644
+--- a/crates/metal2vulkan/src/pipeline/artifact.rs
++++ b/crates/metal2vulkan/src/pipeline/artifact.rs
+@@ -286,7 +286,8 @@ pub struct ModuleStats {
+     pub instructions: u64,
+     /// Structured constructs: selection, switch and loop headers.
+     pub constructs: u32,
+-    /// Loops. The structurizer makes none of its own, so this is the input's own loop count.
++    /// Loops: the input's own, the structurizer makes none, and one for each piece of a kernel's
++    /// threadgroup memory, in which its threads zero it.
+     pub loops: u32,
+     /// The entry's weight as the stage bound weighs it: its instructions with each call counted
+     /// as its callee's body, as a driver inlines every call, and each subgroup instruction as 64
+diff --git a/crates/metal2vulkan/src/tests/engine_dispatch.rs b/crates/metal2vulkan/src/tests/engine_dispatch.rs
+index 61da7e48f6da059380ad26f49d0132f0e58eacbb..37e789e8339b52d2c9c21223d8d1779202f221fb 100644
+--- a/crates/metal2vulkan/src/tests/engine_dispatch.rs
++++ b/crates/metal2vulkan/src/tests/engine_dispatch.rs
+@@ -221,7 +221,8 @@ fn engine_fixture(name: &str) -> Vec<u8> {
+ /// (`lower::sync::barrier::workgroup_scope`), as it did when AIR 2.8's operand was read as the
+ /// execution scope: in `a4_simdgroup_barrier_skipped`, where one simdgroup branches around it, on
+ /// every committed profile both of the kernel's barriers are `barrier.threadgroup` and
+-/// `OpControlBarrier(Workgroup, Workgroup, …)`, and the kernel pins no subgroup.
++/// `OpControlBarrier(Workgroup, Workgroup, …)`, as is the one after its threads zero its
++/// threadgroup memory (`lower::access::local::emit_entry`), and the kernel pins no subgroup.
+ #[test]
+ fn a_simdgroup_barrier_at_threadgroup_memory_scope_is_the_workgroup_barrier() {
+     let bc = engine_fixture("a4_simdgroup_barrier_skipped.ll");
+@@ -242,7 +243,7 @@ fn a_simdgroup_barrier_at_threadgroup_memory_scope_is_the_workgroup_barrier() {
+         let scopes = control_barrier_scopes(&text);
+         assert_eq!(
+             scopes,
+-            ["%uint_2 %uint_2", "%uint_2 %uint_2"],
++            ["%uint_2 %uint_2", "%uint_2 %uint_2", "%uint_2 %uint_2"],
+             "{stem}\n{text}"
+         );
+         compiled += 1;
+@@ -258,7 +259,8 @@ fn a_simdgroup_barrier_at_threadgroup_memory_scope_is_the_workgroup_barrier() {
+ /// another thread observes, so `barrier_scope_thread`'s simdgroup barrier is the simdgroup's own,
+ /// a pure execution barrier (`OpControlBarrier(Subgroup, Subgroup, None)` where the profile pins
+ /// 32 lanes, at `Workgroup` scope where its simdgroups are emulated), and its threadgroup barrier
+-/// the workgroup's.
++/// the workgroup's, as is the one after its threads zero its threadgroup memory
++/// (`lower::access::local::emit_entry`), which `barrier_scope_device` has none of.
+ #[test]
+ fn air_2_8_barriers_of_device_and_thread_memory_scope_translate() {
+     let bc = engine_fixture("barrier_memory_scopes.ll");
+@@ -289,7 +291,7 @@ fn air_2_8_barriers_of_device_and_thread_memory_scope_translate() {
+             Ok(Tier::Emulated) => {
+                 assert_eq!(
+                     scopes,
+-                    ["%uint_2 %uint_2", "%uint_2 %uint_2"],
++                    ["%uint_2 %uint_2", "%uint_2 %uint_2", "%uint_2 %uint_2"],
+                     "{stem}\n{text}"
+                 );
+                 emulated += 1;
+@@ -297,7 +299,7 @@ fn air_2_8_barriers_of_device_and_thread_memory_scope_translate() {
+             Ok(_) => {
+                 assert_eq!(
+                     scopes,
+-                    ["%uint_2 %uint_2", "%uint_3 %uint_3"],
++                    ["%uint_2 %uint_2", "%uint_2 %uint_2", "%uint_3 %uint_3"],
+                     "{stem}\n{text}"
+                 );
+                 pinned += 1;
+diff --git a/crates/metal2vulkan/src/tests/engine_opencl_mode.rs b/crates/metal2vulkan/src/tests/engine_opencl_mode.rs
+index d94289be7ff81bb660af291b4f1880f1e4d1a037..690541d722f8d68d314d8ca29903912adb062d6e 100644
+--- a/crates/metal2vulkan/src/tests/engine_opencl_mode.rs
++++ b/crates/metal2vulkan/src/tests/engine_opencl_mode.rs
+@@ -1072,19 +1072,23 @@ fn runtime_devices() -> Vec<(String, crate::device::Device)> {
+ /// wrapper of two operands or of three, and a parameter each call site binds. Without the mode the
+ /// same AIR's flags are Metal's `mem_flags`: 1 is `mem_device` and 2 `mem_threadgroup`. Each
+ /// barrier is `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | ..)` in the pipeline's
+-/// module, on every committed profile that takes threadgroup memory, under the runtime's policy.
++/// module, on every committed profile that takes threadgroup memory, under the runtime's policy. The
++/// first is the one after the threads zero the kernel's threadgroup memory.
+ #[test]
+ fn an_opencl_mode_barrier_orders_the_memory_its_opencl_flags_name() {
+     let b = Budget::standard();
+     let devices = runtime_devices();
+     let (uniform, workgroup) = (0x40, 0x100);
+     let barrier = |storage| (2, 2, storage, true);
++    let zeroed = barrier(workgroup);
+     let opencl = [
++        zeroed,
+         barrier(workgroup),
+         barrier(uniform),
+         barrier(uniform | workgroup),
+     ];
+     let metal = [
++        zeroed,
+         barrier(uniform),
+         barrier(workgroup),
+         barrier(uniform | workgroup),
+@@ -1149,8 +1153,8 @@ fn an_opencl_mode_barrier_of_a_flag_opencl_does_not_name_is_refused() {
+             .unwrap_or_else(|e| panic!("{route} without the mode: {e}"));
+         assert_eq!(
+             control_barriers(&metal.stage.spirv),
+-            [(2, 2, 0x800, true)],
+-            "{route} without the mode"
++            [(2, 2, 0x100, true), (2, 2, 0x800, true)],
++            "{route} without the mode, after the zeroed memory's"
+         );
+     }
+ }
+@@ -1179,7 +1183,8 @@ fn an_opencl_mode_simdgroup_barrier_keeps_metals_flags() {
+         let storage: Vec<u32> = (control_barriers(&p.stage.spirv).into_iter())
+             .map(|(_, _, storage, _)| storage)
+             .collect();
+-        assert_eq!(storage, [0x100], "OpenCL mode {open_cl_mode}");
++        // The zeroed memory's, then the kernel's.
++        assert_eq!(storage, [0x100, 0x100], "OpenCL mode {open_cl_mode}");
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan/src/tests/engine_simd.rs b/crates/metal2vulkan/src/tests/engine_simd.rs
+index 5ed7abd92fd1023ecb6ca2ee2d2f69179265df73..c7b596e4fc5282ef9348bca7dcd6bcf721e3b55b 100644
+--- a/crates/metal2vulkan/src/tests/engine_simd.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd.rs
+@@ -2172,7 +2172,12 @@ fn a_quad_only_kernel_s_simdgroup_memory_scope_covers_the_simdgroup() {
+         let text = spirv_dis(&words);
+         let scopes = super::engine_dispatch::control_barrier_scopes(&text);
+         if a.subgroup.varying {
+-            assert_eq!(scopes, ["%uint_2 %uint_2"], "{stem}\n{text}");
++            // The workgroup barrier after zeroing precedes the kernel's own.
++            assert_eq!(
++                scopes,
++                ["%uint_2 %uint_2", "%uint_2 %uint_2"],
++                "{stem}\n{text}"
++            );
+             free += 1;
+         }
+     }
+diff --git a/crates/metal2vulkan/src/tests/engine_simd_emulated.rs b/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
+index f79fa5541b027f9766133fde7037c9e32804a291..61249763cd77993c59c7fa8030dcf4dcf7b3f3bc 100644
+--- a/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd_emulated.rs
+@@ -2052,7 +2052,7 @@ fn a_partial_threadgroup_s_exchanges_borrow_the_words_of_the_whole_workgroup() {
+ }
+ 
+ /// The barriers around borrowed words stand under `1 < N` as the exchange's own do: a threadgroup
+-/// of one thread executes the kernel's own two barriers alone, and answers its own sum.
++/// of one thread executes the zeroing barrier and the kernel's own two, and answers its own sum.
+ #[test]
+ fn a_threadgroup_of_one_thread_borrows_words_without_a_barrier() {
+     let bc = assemble_text("full-arena-one", metal2vulkan_devtools::FULL_ARENA);
+@@ -2061,7 +2061,10 @@ fn a_threadgroup_of_one_thread_borrows_words_without_a_barrier() {
+     let (_, words) = link_and_validate(&a, &profile).expect("valid");
+     let (inside, outside) = super::engine_identity::barrier_guards(&spirv_dis(&words));
+     assert!(inside > 0, "the exchanges' barriers");
+-    assert_eq!(outside, 2, "the kernel's own barriers");
++    assert_eq!(
++        outside, 3,
++        "the zeroing barrier and the kernel's two barriers"
++    );
+     let (plan, module) = typed_module(&bc, "full_arena", &profile).expect("full arena");
+     // No thread stored thread 1's words: they read the zero a threadgroup's memory starts at.
+     let got = run_all(&plan, &module, [1, 1, 1], SubgroupSize::W8, None);
+diff --git a/crates/metal2vulkan/src/tests/engine_threadgroup_extent.rs b/crates/metal2vulkan/src/tests/engine_threadgroup_extent.rs
+index c3b2d2c2de90132cb033fbc8f540da7fdba1fbe6..b13c5f58175a1d723f1871cffaf1a13e25590250 100644
+--- a/crates/metal2vulkan/src/tests/engine_threadgroup_extent.rs
++++ b/crates/metal2vulkan/src/tests/engine_threadgroup_extent.rs
+@@ -45,10 +45,20 @@ fn held(words: &[u32]) -> Held {
+     const EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+     const UMIN: u32 = 38;
+     let mut defs: BTreeMap<u32, (u32, Vec<u32>)> = BTreeMap::new();
++    // The kernel's prologue clears Workgroup arrays in parallel. Its access chains
++    // precede the first barrier, separate from the AIR accesses whose bounds we test.
++    let mut clearing = BTreeSet::new();
++    let mut prologue = true;
+     let mut at = 5;
+     while at < words.len() {
+         let (n, code) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+         let w = &words[at..(at + n.max(1)).min(words.len())];
++        if code == crate::spv::Op::ControlBarrier as u32 {
++            prologue = false;
++        }
++        if prologue && CHAINS.contains(&code) {
++            clearing.insert(w[2]);
++        }
+         let read = [
+             TRUE, FALSE, CONSTANT, VARIABLE, LOAD, BITCAST, IADD, LOGICAL_OR, SELECT, SHIFT,
+             EXT_INST,
+@@ -86,14 +96,15 @@ fn held(words: &[u32]) -> Held {
+         }
+         false
+     };
+-    // The program's threadgroup memory: `Workgroup` variables with an initializer.
+     let roots: BTreeSet<u32> = (defs.iter())
+-        .filter(|(_, (c, ops))| *c == VARIABLE && ops.len() == 2 && ops[0] == 4)
++        .filter(|(_, (c, ops))| *c == VARIABLE && ops.first() == Some(&4))
+         .map(|(id, _)| *id)
+         .collect();
+     let into: BTreeMap<u32, &[u32]> = (defs.iter())
+-        .filter(|(_, (c, ops))| {
+-            CHAINS.contains(c) && ops.first().is_some_and(|b| roots.contains(b))
++        .filter(|(id, (c, ops))| {
++            CHAINS.contains(c)
++                && !clearing.contains(*id)
++                && ops.first().is_some_and(|b| roots.contains(b))
+         })
+         .map(|(id, (_, ops))| (*id, &ops[1..]))
+         .collect();
+diff --git a/crates/metal2vulkan/src/tests/engine_threadgroup_floats.rs b/crates/metal2vulkan/src/tests/engine_threadgroup_floats.rs
+index c0fa9c18a000b4f7d205d229e6d1b146f81ecb42..23cac898deb5f2f28da4b33137cffd7106362b5a 100644
+--- a/crates/metal2vulkan/src/tests/engine_threadgroup_floats.rs
++++ b/crates/metal2vulkan/src/tests/engine_threadgroup_floats.rs
+@@ -380,8 +380,8 @@ type Case<'a> = (&'a [u8], &'a str, Spec<'a>);
+ type Spec<'a> = &'a [(SpecKey, u64)];
+ 
+ /// Each kernel through `from_queries` is of `float` words: one `Workgroup` `float` array (of 64
+-/// words for the static 64), 12 access chains into it (one a lane: 1 + 4 stored, 1 + 4 + 2
+-/// loaded), the `.floats` census names, no threadgroup check, and the exact answers.
++/// words for the static 64), 13 access chains into it (one a lane: 1 + 4 stored, 1 + 4 + 2
++/// loaded; one its threads zero it through), the `.floats` census names, no threadgroup check, and the exact answers.
+ #[test]
+ fn an_arena_of_float_accesses_is_a_float_array_through_from_queries() {
+     let st = assemble(&static_kernel(64));
+@@ -404,7 +404,7 @@ fn an_arena_of_float_accesses_is_a_float_array_through_from_queries() {
+             if entry == "tg_static" {
+                 assert_eq!(s.lengths, vec![68], "{what}: {s:?}");
+             }
+-            assert_eq!(s.chains, 12, "{what}: {s:?}");
++            assert_eq!(s.chains, 13, "{what}: {s:?}");
+             let (plan, m) = typed_module(bc, entry, &prof).expect("module");
+             let tg = plan.families.access.local.tg.as_ref().expect("an arena");
+             assert_eq!(tg.words, TgWords::Floats, "{what}");
+diff --git a/crates/metal2vulkan/src/tests/engine_threadgroup_in_range.rs b/crates/metal2vulkan/src/tests/engine_threadgroup_in_range.rs
+index 9ba74e46e79b4f75bf1915ec16fdece221ebc11f..d2bea32bd4fc302356ce8ddefcfefe5607151cd9 100644
+--- a/crates/metal2vulkan/src/tests/engine_threadgroup_in_range.rs
++++ b/crates/metal2vulkan/src/tests/engine_threadgroup_in_range.rs
+@@ -222,25 +222,76 @@ mod op {
+     pub const TYPE_FLOAT: u32 = crate::spv::Op::TypeFloat as u32;
+     pub const TYPE_ARRAY: u32 = crate::spv::Op::TypeArray as u32;
+     pub const TYPE_POINTER: u32 = crate::spv::Op::TypePointer as u32;
++    pub const STORE: u32 = crate::spv::Op::Store as u32;
+     pub const DIVISIONS: [u32; 5] = [134, 135, 137, 138, 139];
+     pub const SELECT: u32 = crate::spv::Op::Select as u32;
+     /// `OpIEqual` to `OpSLessThanEqual`, the integer compares.
+     pub const COMPARES: std::ops::RangeInclusive<u32> = 170..=179;
+     pub const WORKGROUP: u32 = 4;
++    pub const FUNCTION: u32 = 7;
+     pub const GLSL_UMIN: u32 = 38;
+ }
+ 
+-/// The access chains of `words` into a zero-initialized `Workgroup` variable (the program's
+-/// threadgroup memory: the arena and its typed objects; the translator's own exchange and vote
+-/// words have no initializer) with an index that is neither a constant nor bounded: an index is
+-/// bounded where it is a GLSL `UMin`, a choice between one and the bare offset by a condition fixed
+-/// when the pipeline is made (`access::extent`: the driver takes the bare one where every value
+-/// the offset has is in range), or a constant shift right or a sum with a constant of a bounded
+-/// index. Each entry is the chain's result id and the index's.
++/// The program's threadgroup memory in `words`, the arena and its typed objects, and the access
++/// chains a kernel's threads zero it through: each `Workgroup` variable with a null initializer,
++/// and each a kernel's threads write zeros into ahead of its body instead
++/// (`lower::access::local::emit_entry`), a null stored through a chain straight into it whose last
++/// index is its loop's counter, a `Function` variable's load. The translator's own exchange and
++/// vote words are neither.
++fn program_memory(words: &[u32]) -> (BTreeSet<u32>, BTreeSet<u32>) {
++    let (mut initialized, mut workgroup, mut counters) =
++        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
++    let (mut nulls, mut loads, mut chains) = (BTreeSet::new(), BTreeMap::new(), Vec::new());
++    let mut stores = Vec::new();
++    let mut i = 5;
++    while i < words.len() {
++        let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
++        let w = &words[i..(i + n.max(1)).min(words.len())];
++        match code {
++            op::VARIABLE if w.len() >= 4 && w[3] == op::WORKGROUP => {
++                workgroup.insert(w[2]);
++                if w.len() >= 5 {
++                    initialized.insert(w[2]);
++                }
++            }
++            op::VARIABLE if w.len() >= 4 && w[3] == op::FUNCTION => {
++                counters.insert(w[2]);
++            }
++            op::CONSTANT_NULL if w.len() >= 3 => {
++                nulls.insert(w[2]);
++            }
++            op::LOAD if w.len() >= 4 => {
++                loads.insert(w[2], w[3]);
++            }
++            op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN if w.len() >= 5 => {
++                chains.push((w[2], w[3], w[w.len() - 1]));
++            }
++            op::STORE if w.len() >= 3 => stores.push((w[1], w[2])),
++            _ => {}
++        }
++        i += n.max(1);
++    }
++    let zeroing: BTreeMap<u32, u32> = (chains.iter())
++        .filter(|(id, base, index)| {
++            workgroup.contains(base)
++                && loads.get(index).is_some_and(|p| counters.contains(p))
++                && (stores.iter()).any(|(at, value)| at == id && nulls.contains(value))
++        })
++        .map(|&(id, base, _)| (id, base))
++        .collect();
++    let mut roots = initialized;
++    roots.extend(zeroing.values());
++    (roots, zeroing.into_keys().collect())
++}
++
++/// The access chains of `words` into the program's threadgroup memory ([`program_memory`]),
++/// those of its zeroing aside, with an index that is neither a constant nor bounded: an index is
++/// bounded where it is a GLSL `UMin`, or a constant shift right or a sum with a constant of a
++/// bounded index. Each entry is the chain's result id and the index's.
+ pub(super) fn unbounded_chains(words: &[u32]) -> Vec<(u32, u32)> {
+     let mut defs: BTreeMap<u32, (u32, Vec<u32>)> = BTreeMap::new();
+     let mut glsl = BTreeSet::new();
+-    let mut roots = BTreeSet::new();
++    let (roots, zeroing) = program_memory(words);
+     let mut chains = Vec::new();
+     let mut i = 5;
+     while i < words.len() {
+@@ -253,9 +304,6 @@ pub(super) fn unbounded_chains(words: &[u32]) -> Vec<(u32, u32)> {
+                     glsl.insert(w[1]);
+                 }
+             }
+-            op::VARIABLE if w.len() >= 5 && w[3] == op::WORKGROUP => {
+-                roots.insert(w[2]);
+-            }
+             op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN | op::PTR_ACCESS_CHAIN => {
+                 chains.push((w[2], w[3], w[4..].to_vec()));
+             }
+@@ -320,7 +368,7 @@ pub(super) fn unbounded_chains(words: &[u32]) -> Vec<(u32, u32)> {
+     };
+     let mut out = Vec::new();
+     for (id, base, indices) in &chains {
+-        if !roots.contains(&root(*base)) {
++        if !roots.contains(&root(*base)) || zeroing.contains(id) {
+             continue;
+         }
+         for &ix in indices {
+@@ -940,8 +988,9 @@ copy:
+ }
+ "#;
+ 
+-/// The typed accesses of a module into its `Workgroup` arrays of `float`s (the flat typed
+-/// objects of the kernels here), read from its words.
++/// The typed accesses of a module into its `Workgroup` arrays of `float`s of the program's
++/// threadgroup memory (the flat typed objects of the kernels here, [`program_memory`]), the
++/// chains its threads zero them through aside, read from its words.
+ #[derive(Debug)]
+ struct FlatAccesses {
+     /// Each such array's length, in id order.
+@@ -1026,7 +1075,7 @@ fn flat_accesses(words: &[u32]) -> FlatAccesses {
+             op::CONSTANT if w.len() >= 4 => {
+                 consts.insert(w[2], u64::from(w[3]));
+             }
+-            op::VARIABLE if w.len() >= 5 && w[3] == op::WORKGROUP => {
++            op::VARIABLE if w.len() >= 4 && w[3] == op::WORKGROUP => {
+                 vars.insert(w[2], w[1]);
+             }
+             op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN => {
+@@ -1070,7 +1119,8 @@ fn flat_accesses(words: &[u32]) -> FlatAccesses {
+     };
+     let mut lens = Vec::new();
+     let mut of_floats = BTreeSet::new();
+-    for (var, ptr) in &vars {
++    let (program, zeroing) = program_memory(words);
++    for (var, ptr) in vars.iter().filter(|(var, _)| program.contains(var)) {
+         let Some(&(_, pointee)) = ptrs.get(ptr) else {
+             continue;
+         };
+@@ -1090,7 +1140,7 @@ fn flat_accesses(words: &[u32]) -> FlatAccesses {
+     };
+     let into: Vec<_> = chains
+         .iter()
+-        .filter(|(_, base, _)| of_floats.contains(base))
++        .filter(|(id, base, _)| of_floats.contains(base) && !zeroing.contains(id))
+         .collect();
+     let bounded: BTreeSet<(u32, u32)> = into
+         .iter()
+diff --git a/crates/metal2vulkan/src/tests/engine_zeroed_threadgroup.rs b/crates/metal2vulkan/src/tests/engine_zeroed_threadgroup.rs
+index 84cfe3b25e393e13c25ec43ca58aeb934f2becd4..53853cce7005d1f966bd757944ddad9144d57a1c 100644
+--- a/crates/metal2vulkan/src/tests/engine_zeroed_threadgroup.rs
++++ b/crates/metal2vulkan/src/tests/engine_zeroed_threadgroup.rs
+@@ -1,12 +1,12 @@
+ //! Threadgroup memory before the program writes it (`device::profile::ThreadgroupStart`).
+ //!
+-//! - Through `Device::from_queries` every `Workgroup` variable that holds a function's threadgroup
+-//!   memory has a null initializer: the arena of a declared array and a `[[threadgroup(0)]]`
++//! - Through `Device::from_queries` the threads of a kernel write zeros into every `Workgroup`
++//!   variable that holds its threadgroup memory before its body runs, and none has an initializer
++//!   (`lower::access::local::emit_entry`): the arena of a declared array and a `[[threadgroup(0)]]`
+ //!   region, whose length specialization gives, and a typed threadgroup object. A thread that
+ //!   reads its words before any thread writes them reads zero on the CPU interpreter, in both
+ //!   scheduling orders and in each of two threadgroups, and the module passes `spirv-val`.
+-//! - The emulated-SIMD-group variant of the same kernel lowers under the zero form: its arena is
+-//!   null-initialized and its exchange scratch, which the emulation writes before it reads, is not.
++//! - The emulated-SIMD-group variant of the same kernel zeroes its arena the same way.
+ //! - A profile without `shaderZeroInitializeWorkgroupMemory` refuses such a function through
+ //!   `Device::from_queries` (`Unsupported{ZeroedThreadgroupMemory}`).
+ 
+@@ -202,7 +202,7 @@ fn run_in(m: &TypedModule, res: &Resources, order: Order) -> Result<Vec<u32>, In
+ const REGION: [(SpecKey, u64); 1] = [(SpecKey::TgLength(0), 4 * THREADS as u64)];
+ 
+ /// Through `from_queries` the arena of a declared array beside a region, and a typed threadgroup
+-/// object, are null-initialized, and every word read before the program writes it reads zero, in
++/// object, are zeroed by the kernel's threads, and every word read before the program writes it reads zero, in
+ /// both scheduling orders; the modules pass `spirv-val`.
+ #[test]
+ fn threadgroup_memory_reads_zero_until_the_program_writes_it_through_from_queries() {
+@@ -227,7 +227,7 @@ fn threadgroup_memory_reads_zero_until_the_program_writes_it_through_from_querie
+             let (plan, m) =
+                 typed_module(bc, entry, &prof).unwrap_or_else(|e| panic!("{what}: {e}"));
+             let local = &plan.families.access.local;
+-            assert!(local.zeroed, "{what}");
++            assert!(local.zeroed && local.zeroed_by_threads, "{what}");
+             if entry == "tg_typed" {
+                 assert!(
+                     local
+@@ -239,7 +239,7 @@ fn threadgroup_memory_reads_zero_until_the_program_writes_it_through_from_querie
+             } else {
+                 assert!(local.tg.as_ref().is_some_and(|tg| !tg.regions.is_empty()));
+             }
+-            assert_eq!(workgroup_inits(&m), vec![(true, true)], "{what}");
++            assert_eq!(workgroup_inits(&m), vec![(false, false)], "{what}");
+             let res = resources(&plan, words, spec);
+             for order in [Order::Forward, Order::Reverse] {
+                 let out = run_in(&m, &res, order).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+@@ -250,12 +250,11 @@ fn threadgroup_memory_reads_zero_until_the_program_writes_it_through_from_querie
+ }
+ 
+ /// The emulated-SIMD-group variant of a kernel whose arena holds a declared array beside a
+-/// region lowers through `from_queries`: the arena, its length a specialization operation, is
+-/// null-initialized, and the exchange scratch, of a length the threadgroup's size gives, has no
+-/// initializer. A null of the scratch's type would be one too, so the scratch staying
+-/// uninitialized is the translator's choice (it writes every word it reads), not the builder's.
++/// region lowers through `from_queries`, and its threads zero the arena, its length a
++/// specialization operation: neither it nor the exchange scratch, which the emulation writes
++/// before it reads, has an initializer.
+ #[test]
+-fn the_emulated_variant_zeroes_its_arena_and_not_its_scratch() {
++fn the_emulated_variant_zeroes_its_arena_by_its_threads() {
+     let bc = assemble(&unwritten(true));
+     let mut inputs = LowerInputs::new();
+     inputs.emulated_simdgroups = true;
+@@ -272,9 +271,8 @@ fn the_emulated_variant_zeroes_its_arena_and_not_its_scratch() {
+             crate::device::subgroup::Tier::Emulated,
+             "{what}"
+         );
+-        let mut inits = workgroup_inits(&m);
+-        inits.sort_unstable();
+-        assert_eq!(inits, vec![(false, false), (true, true)], "{what}");
++        assert!(plan.families.access.local.zeroed_by_threads, "{what}");
++        assert_eq!(workgroup_inits(&m), vec![(false, false); 2], "{what}");
+     }
+ }
+ 
+diff --git a/docs/API.md b/docs/API.md
+index 9b10011315228fb35758bd32d9157e608430e402..c34a6db60426977f4849a200e76483d3f9a5ff8e 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -1077,9 +1077,12 @@ through buffer arguments it reads at any index.
+   `u32` words.
+ - **Threadgroup memory before the program writes it.** A function's threadgroup memory reads zero until the program writes it: the `Workgroup` variables
+   that hold it, its threadgroup arena (declared threadgroup variables, `[[threadgroup(n)]]`
+-  arguments and an explicit imageblock) and its typed threadgroup objects, have a null
+-  initializer, in every threadgroup of every dispatch. That needs
+-  `shaderZeroInitializeWorkgroupMemory`, which Vulkan 1.3 requires; a function that uses
++  arguments and an explicit imageblock) and its typed threadgroup objects, start at zero in every
++  threadgroup of every dispatch. A kernel's threads write the zeros before its body, each its
++  share, and wait for one another at a barrier; any other function's variables have a null
++  initializer, which some drivers write far more slowly (on a Mali-G925 the median dispatch of a
++  blur kernel with 11 KiB a threadgroup took 0.57 ms with it and 0.04 ms with the threads'
++  writes). Either needs `shaderZeroInitializeWorkgroupMemory`, which Vulkan 1.3 requires; a function that uses
+   threadgroup memory on a profile without it is `Unsupported` with
+   `Feature::ZeroedThreadgroupMemory`. The translator's own `Workgroup` words have none: an
+   emulated SIMD group's exchange scratch and vote word, an object function's mesh grid, a mesh
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index fb31fa140d17411312838baefb14a0e4613dce1a..d232fc1539068643fab3b5d6055b77abd7cc0555 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -80,7 +80,7 @@ Each refusal a Metal program can reach and Metal does not make itself has a line
+ | `HandleAsPointer` | A resource handle used as a byte pointer, or conflicting handle provenance | every device (no Vulkan mechanism); every device (not implemented) | `ours` | 7: `crates/metal2vulkan/src/lower/access/handle.rs (domain_kind)`, `crates/metal2vulkan/src/lower/access/handle.rs (element, 2 sites)` (+3) | `rare`: resource handles used as byte pointers |
+ | `ConstantGlobalEscaping` | A program-scope constant that holds what has no bytes | every device (not implemented) | `ours` | 2: `crates/metal2vulkan/src/memory/plan.rs (blob_nodes)`, `crates/metal2vulkan/src/memory/plan.rs (serialize)` | `none`: a constant whose initializer has no bytes: inline assembly, or the address of what is no constant and no function, which MSL gives no way to write |
+ | `ThreadgroupMemorySize` | Threadgroup memory above the device limit | devices short of a device limit the site names; every device (no Vulkan mechanism) | `device` | 2: `crates/metal2vulkan/src/memory/arena.rs (check)`, `crates/metal2vulkan/src/memory/plan.rs (too_large)` | `rare`: threadgroup memory past a smaller device's limit |
+-| `ZeroedThreadgroupMemory` | Threadgroup memory that reads zero until the program writes it, on `Device::from_queries`' profile | devices short of a Vulkan feature the site names | `device` | 1: `crates/metal2vulkan/src/lower/access/local.rs (zero_threadgroup)` | `rare`: threadgroup memory on a device without shaderZeroInitializeWorkgroupMemory, which Vulkan 1.3 requires |
++| `ZeroedThreadgroupMemory` | Threadgroup memory that reads zero until the program writes it, on `Device::from_queries`' profile without `shaderZeroInitializeWorkgroupMemory`,... | devices short of a Vulkan feature the site names | `device` | 1: `crates/metal2vulkan/src/lower/access/local.rs (zero_threadgroup)` | `rare`: threadgroup memory on a device without shaderZeroInitializeWorkgroupMemory, which Vulkan 1.3 requires |
+ | `CoherentMemory` | `coherent(device)` accesses (Vulkan memory model) | devices short of a Vulkan feature the site names | `device` | 1: `crates/metal2vulkan/src/lower/sync/memory_model.rs (check)` | `rare`: coherent(device) accesses |
+ | `Int64Atomics` | 64-bit atomics | devices short of a Vulkan feature the site names | `device` | 1: `crates/metal2vulkan/src/lower/access/atomic.rs (select)` | `rare`: 64-bit atomics |
+ | `ImageAtomics` | Image atomics beyond 32-bit integers | every device (not implemented) | `ours` | 1: `crates/metal2vulkan/src/lower/texture/atomic.rs (select)` | `rare`: texture atomics beyond 32-bit integers |

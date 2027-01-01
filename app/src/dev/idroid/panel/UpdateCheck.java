@@ -30,9 +30,9 @@ import java.util.Locale;
 
 /**
  * New versions of the app: the project's latest release on GitHub (drafts and pre-releases
- * are not "latest"), compared with this one's version name. Updates are checked only when
- * the user taps Check for updates in Settings (SettingsActivity); the app does not check
- * on launch. The download is the release's APK, in the
+ * are not "latest"), compared with this one's version name. At a start (onLaunch) a newer one
+ * is offered in a dialog, unless the user put it off (a day) or skipped it; the settings'
+ * check (AboutPage) offers it always. The download is the release's APK, in the
  * browser: Android installs it over this one (same signing key).
  *
  * With beta builds on (the settings' switch), the pre-release "beta" is asked as well: the
@@ -46,10 +46,18 @@ import java.util.Locale;
  */
 final class UpdateCheck {
     static final String REPO = UpdateSite.REPO;
+    static final String SITE = "https://idroid.run", SOURCE = "https://github.com/" + REPO;
     // Gone to where the site's answer is not read: with a count of answers to an address.
     private static final String API = "https://api.github.com/repos/" + REPO + "/releases/";
     static final String BETA_TAG = UpdateSite.BETA_TAG;  // the pre-release apk.yml keeps at the latest beta build
-    private static final String PREFS = "update", BETA = "beta";
+    private static final String PREFS = "update", SKIPPED = "skipped", LATER = "later-version", LATER_UNTIL = "later-until",
+            BETA = "beta";
+    private static final long LATER_FOR = 24 * 3600 * 1000L;
+    private static boolean launched;  // one check a process (a start of the app)
+    // A start's offer not answered yet, and the activity to show it on: an activity made anew
+    // (a configuration change at the start) loses its dialog, and the new one shows it again.
+    private static Release pending;
+    private static java.lang.ref.WeakReference<Activity> showOn = new java.lang.ref.WeakReference<>(null);
 
     /**
      * A release: its version ("0.3", no "v"; a beta build's as scripts/build-apk.sh names it,
@@ -75,6 +83,33 @@ final class UpdateCheck {
     }
 
     private UpdateCheck() {}
+
+    /** At a start of the app (an activity's onCreate): a newer release the user has not put off is offered. */
+    static void onLaunch(Activity a) {
+        showOn = new java.lang.ref.WeakReference<>(a);
+        if (launched) {
+            showPending();
+            return;
+        }
+        launched = true;
+        final Context app = a.getApplicationContext();
+        check(app, (newer, error) -> {
+            if (newer == null) return;
+            SharedPreferences p = prefs(app);
+            if (newer.version.equals(p.getString(SKIPPED, null))) return;
+            // "Later" puts off that version, and a beta build any beta build: there is a new one at every change.
+            boolean putOff = newer.beta || newer.version.equals(p.getString(LATER, null));
+            if (putOff && System.currentTimeMillis() < p.getLong(LATER_UNTIL, 0)) return;
+            pending = newer;
+            showPending();
+        });
+    }
+
+    private static void showPending() {
+        Activity a = showOn.get();
+        if (pending == null || a == null || a.isFinishing() || a.isDestroyed()) return;
+        offer(a, pending, true);
+    }
 
     /** Whether beta builds are offered as well as releases (the settings' switch). */
     static boolean beta(Context c) {
@@ -219,10 +254,10 @@ final class UpdateCheck {
     /** The releases' feed; null where it is the one read before (304, by the ETag kept of it). */
     private static FeedAnswer feed(Context c, String etag, String current) throws IOException {
         HttpURLConnection h = open(UpdateSite.feed(), current);
-        if (etag != null) h.setRequestProperty("If-None-Match", etag);
+        if (etag != null && !etag.isEmpty()) h.setRequestProperty("If-None-Match", etag);
         try {
             int code = h.getResponseCode();
-            if (code == 304 && etag != null) return null;
+            if (code == 304 && etag != null && !etag.isEmpty()) return null;
             if (code != 200) throw new IOException("HTTP " + code);
             UpdateFeed feed;
             try (InputStream in = h.getInputStream()) {
@@ -272,8 +307,11 @@ final class UpdateCheck {
             int etag = all.indexOf('\n'), title = all.indexOf('\n', etag + 1), link = all.indexOf('\n', title + 1);
             if (etag < 0 || title < 0 || link < 0) return null;
             // The ETag is kept with the entry it was read with, so a 304 names the same thing.
+            // Treat an empty header line (absent ETag) or legacy bare "null" as no ETag.
+            String savedEtag = all.substring(0, etag);
+            if (savedEtag.isEmpty() || "null".equals(savedEtag)) savedEtag = null;
             return new Cached(new UpdateFeed.Entry(all.substring(title + 1, link), all.substring(etag + 1, title), all.substring(link + 1)),
-                    all.substring(0, etag));
+                    savedEtag);
         }
     }
 
@@ -350,23 +388,42 @@ final class UpdateCheck {
         return e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
     }
 
-    /** The dialog that offers a newer release (manual check in Settings). */
-    static void offer(Activity a, Release r) {
-        TextView notes = new TextView(a);
-        notes.setText(r.notes.isEmpty() ? a.getString(R.string.update_no_notes) : r.notes);
-        notes.setTextSize(14);
-        notes.setTextColor(a.getColor(R.color.dialog_message));
-        notes.setLineSpacing(0f, 1.4f);
-        notes.setTextIsSelectable(true);
-        int pad = (int) (24 * a.getResources().getDisplayMetrics().density);
-        notes.setPadding(pad, pad / 3, pad, 0);
-        Dialogs.Builder b = Dialogs.builder(a)
+    /**
+     * The sheet that offers a newer release; with "skip this version" at a start's (a beta
+     * build's has the release page instead: skipped, the next change's would be offered).
+     */
+    static void offer(Activity a, Release r, boolean atLaunch) {
+        Dialogs.Builder b = Dialogs.sheet(a)
                 .setTitle(a.getString(r.beta ? R.string.update_title_beta : R.string.update_title, r.version, currentVersion(a)))
-                .setView(notes);
-        b.setPositiveButton(R.string.update_download, (d, w) -> open(a, r.download));
-        b.setNegativeButton(R.string.update_later, null);
-        b.setNeutralButton(R.string.update_page, (d, w) -> open(a, r.page));
-        b.show();
+                .setMessage(r.notes.isEmpty() ? a.getString(R.string.update_no_notes) : r.notes);
+        if (atLaunch) {
+            // Answered (a button, or back): not shown again in this process.
+            b.setPositiveButton(R.string.update_download, (d, w) -> {
+                pending = null;
+                open(a, r.download);
+            });
+            b.setOnCancelListener(d -> pending = null);
+            b.setNegativeButton(R.string.update_later, (d, w) -> {
+                pending = null;
+                prefs(a).edit().putString(LATER, r.version).putLong(LATER_UNTIL, System.currentTimeMillis() + LATER_FOR).apply();
+            });
+            if (r.beta) {
+                b.setNeutralButton(R.string.update_page, (d, w) -> {
+                    pending = null;
+                    open(a, r.page);
+                });
+            } else {
+                b.setNeutralButton(R.string.update_skip, (d, w) -> {
+                    pending = null;
+                    prefs(a).edit().putString(SKIPPED, r.version).apply();
+                });
+            }
+        } else {
+            b.setPositiveButton(R.string.update_download, (d, w) -> open(a, r.download));
+            b.setNegativeButton(R.string.update_later, null);
+            b.setNeutralButton(R.string.update_page, (d, w) -> open(a, r.page));
+        }
+        b.show().<TextView>findViewById(android.R.id.message).setTextIsSelectable(true);
     }
 
     static String currentVersion(Context c) {

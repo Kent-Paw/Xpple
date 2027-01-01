@@ -71,3 +71,22 @@ Author: 老梁&AI
   - `tools/fwprep/cache.go` 同时保留 `duoCodePatches` 与上游 `visionCodePatches`；`install.go` 保留 Xpple `firmwareSet` 的 `exclaveOSImage/exclaveOSSize` 字段；`registry.go` 保留 `iPhone19,4` duo fills 和 `Device.DUO` 双 shim 逻辑。
   - GPU 补丁 `Support-iOS-packed-10-bit-formats-and-formatless-sto.patch` 追加到上游 `metal2vulkan` series 末尾，并按上游 `9d1c797` 新编译架构重接：`pipeline.rs` 的 provisional storage format 探测与 `Compiled::storage_inputs`，`encoder.rs` 按实际纹理格式向 `Aliases`/`SlotForm` 注入 `AliasForm::Choice` 并在 `lowered` 中参与 variant 选择。
 - **移除过时测试**：删除 Xpple 自有 `tools/fwprep/mac_quarantine_agent_test.go`。上游 `macCoreAgents` 处理策略已改为保留 core agent 的 `RunAtLoad`，`com.apple.coreservices.uiagent` 仍保留在 `macCoreAgents` 中，原测试断言“必须去掉 RunAtLoad”已与当前行为不符；`bash tools/fwprep/with-apfs.sh test ./...` 全部通过。
+
+## 2027-01-01 同步上游 `bf683c6f`（v0.15.1）
+
+- **同步范围**：从上游 `69c19c9c` 合并到 `bf683c6f`（v0.15.1，298 个提交），主要包括：
+  - UI 全面改为 Kotlin + Jetpack Compose：新增 `SettingsActivity.kt`、`SetupActivity.kt`、`SettingsPage.kt`、`DisplayPage.kt`、`ControlsPage.kt`、`MacDesktopPage.kt`、`AboutPage.kt`、`HardwarePage.kt` 等，删除旧 Java `SettingsActivity.java`/`SetupActivity.java`；
+  - GPU 新增 11 个 `metal2vulkan` 补丁与 3 个 `reims-vgpu` 补丁（有序输入/反馈回路回退、scissor 裁剪、Mali/PowerVR/Adreno 修复等），`gpu/sources.lock` pin 不变（`reims-vgpu 54088c08`、`metal2vulkan 9d1c797`）；
+  - kernel 增加 LSE 原子指令模拟、`IOMobileFramebuffer` 虚拟 framebuffer 与 AppleTV selector 23/79/57、`corecrypto_trap`、`plain_forms` 等；
+  - app 增加 6GB RAM 门槛、启动时更新检查（Xpple 关闭启动自动检查，仅保留设置页手动检查）。
+- **合并时保留的 Xpple 本地逻辑**：
+  - macOS 运行时旋转：`MacRotation`、`MainActivity.syncGuestDisplay` 的 `FULL_SENSOR`、`PanelView.macQuarterTurns()` 与 `Device.macLocalDisplayMetrics/macPanelGeometry`；不采用上游静态 `Device.MacOrientation`，`DisplayPage` 不提供静态方向设置。
+  - MacDesktop 自定义分辨率上限保持 `5120×3840`，并保留 Xpple 的渲染模式设置（`settings_render_mode`）。
+  - 保留 DUO/PAD 支持：`Device.DUO` 双屏、外屏满屏/内屏固定横屏、`PAD_DISPLAY_ZOOM` 1.0×–1.4×、手机拉伸填充、浮动 Home 开关。
+  - 保留内存信息页（`MemoryPage.kt`，从旧 Java 页面移植到 Compose，显示系统内存、ZRAM、ION、macOS 虚拟机、Top 进程、GPU 帧时间与缓存峰值）。
+  - `GuestFiles.java` 保留 DUO 环境变量逻辑；`MacMenuBar.java`/`PanelView.java` 保留 Xpple 旋转坐标换算、Send-to-Mac、悬浮菜单与触控缩放/滚动逻辑。
+  - `kernel/iokit.cpp` 保留 Xpple `d->main` 多显示逻辑；`kernel/isa_compat.cpp/.h` 保留 Xpple `g_pauth_lr/g_cpa/g_cssc/g_wfxt` 与 `stubs_needed()`；`kernel/loader.cpp` 保留 `dyld_shared_cache_arm64e`/`dyld_shared_cache_arm64e_x1` 两个缓存名。
+  - `tools/fwprep/registry.go` 保留 `iPhone19,4` DUO 双 shim（`disp0` 主 / `dispsec` 副、UUID、尺寸、touchscreen UUID、drop `dispsext0` 与 `dart-dispext0`）；`tools/fwprep/cache.go` 缓存补丁版本更新为 `phone-18`。
+  - GPU 补丁 `Support-iOS-packed-10-bit-formats-and-formatless-sto.patch` 继续追加在 `gpu/patches/metal2vulkan/series` 末尾；`metal2vulkan` 129 个补丁、`reims-vgpu` 73 个补丁已按新 series 重放并保存。
+- **新 UI 适配**：`SetupPictures.kt` 补上 `Device.DUO` 轮廓分支；`AboutPage` 标题/源码链接指向 `Kent-Paw/Xpple`；`SetupActivity.kt` 删除启动自动 `UpdateCheck.onLaunch` 调用。
+- **验证**：Kotlin `:app:compileReleaseKotlin` 通过；`bash tools/fwprep/with-apfs.sh test ./...` 全部通过（fwprep、aea、lzraven）；`scripts/build.sh`、`scripts/build-fwprep.sh`、`scripts/build-gpu.sh lib host bundle`、`scripts/build-hooks.sh`、`scripts/build-installer.sh` 均构建成功。

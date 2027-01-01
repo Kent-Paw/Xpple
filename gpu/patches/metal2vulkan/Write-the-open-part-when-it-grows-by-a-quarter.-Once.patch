@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rodrigo=20Tom=C3=A9?= <tomecafeconrodrigo@live.com>
+Date: Thu, 10 Dec 2026 13:20:59 +0100
+Subject: [PATCH] Write the open part when it grows by a quarter. Once per
+ part, save growth of at least an eighth after ten idle seconds. This keeps
+ progress when Android kills a process without a quiesce. Preserve the cache
+ thread's late writes for costly compiles and its rotation of full parts.
+
+iDroid: 07333b5 (#22)
+Upstream-Status: Pending
+Signed-off-by: RodrigoTomeES <hi@rodrigotome.es>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+Signed-off-by: Everett <everettjf@live.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs | 67 ++++++++++++++++++++++--
+ 1 file changed, 63 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 151b78004a61c39290c8fe9adf6c19623a98e625..3d88d3d8503e14af1cdf0dd7ad75b621edf65aa7 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -21,7 +21,8 @@
+ //! last written, so the drop after it neither reads the same data again nor counts another skip.
+ //! Where the open part's file lacks [`LATE_COMPILED`] of compile time or more, the creation calls'
+ //! time the cache did not answer, the cache thread looks once more after [`LATE_NANOS`] with no
+-//! creation, and writes what grew at all: a late write, of one part.
++//! creation, and writes what grew at all: a late write, of one part. Otherwise a quarter of
++//! growth triggers a write, with one idle checkpoint per open part after an eighth of growth.
+ //!
+ //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
+ //! before it takes a cache until it ends, and the cache thread's look holds it exclusive around its
+@@ -122,6 +123,8 @@ pub(crate) const PARTS_KEPT: usize = 32;
+ /// How long pipeline creation stays quiet, no creation running and none ending, before the
+ /// cache thread looks at the cache: 20 ms, in nanoseconds of [`host_time`].
+ const QUIET_NANOS: u64 = 20_000_000;
++/// Growth in quarters of the last write that warrants an ordinary write of the open part.
++const WRITE_GROWTH_QUARTERS: u64 = 1;
+ 
+ /// How long no creation has ended when the cache thread looks for a late write, in nanoseconds.
+ const LATE_NANOS: u64 = 10_000_000_000;
+@@ -1552,6 +1555,8 @@ pub(crate) struct Caches {
+     created: AtomicU64,
+     /// Set by a creation's end, cleared by the cache thread's look at the cache.
+     grown: AtomicBool,
++    /// A look found growth below the ordinary write threshold.
++    idle_pending: AtomicBool,
+     /// The time of the creation calls the cache did not answer since the cache thread last wrote
+     /// the open part, in nanoseconds: what a late write would keep.
+     unwritten: AtomicU64,
+@@ -1680,6 +1685,8 @@ struct Pipelines {
+     /// bound, or when it was made: what the next write must grow past. 0 where its keys alone are to
+     /// be written.
+     written: u64,
++    /// At most one extra size-based idle write per open part.
++    idle_used: bool,
+     /// The size of an empty cache's data.
+     empty: u64,
+     /// The full parts, the latest used first as the cache directory's list had them.
+@@ -1824,6 +1831,7 @@ impl Pipelines {
+         }
+         self.parts.insert(0, part);
+         (self.id, self.kept, self.written) = (new_id(), None, self.empty);
++        self.idle_used = false;
+     }
+ 
+     /// Puts the parts this device used before the others, each kind in its order.
+@@ -2162,6 +2170,7 @@ impl Caches {
+                 kept: None,
+                 keys: Vec::new(),
+                 written: 0,
++                idle_used: false,
+                 empty: 0,
+                 parts: Vec::new(),
+                 slots: HashMap::new(),
+@@ -2173,6 +2182,7 @@ impl Caches {
+             creating: AtomicUsize::new(0),
+             created: AtomicU64::new(host_time()),
+             grown: AtomicBool::new(false),
++            idle_pending: AtomicBool::new(false),
+             unwritten: AtomicU64::new(0),
+             part_bytes: AtomicU64::new(bounds.0),
+             bound: AtomicU64::new(bounds.1),
+@@ -2678,6 +2688,9 @@ impl Caches {
+     /// write is due ([`Caches::late_in`]), and none where it is not.
+     pub(crate) fn look_in(&self, now: u64) -> Option<Duration> {
+         if !self.grown.load(SeqCst) {
++            if self.idle_pending.load(Relaxed) && self.creating.load(SeqCst) == 0 {
++                return Some(self.quiet_in(LATE_NANOS, now));
++            }
+             return self.late_in(now);
+         }
+         if self.creating.load(SeqCst) > 0 {
+@@ -2726,7 +2739,7 @@ impl Caches {
+ 
+     /// On the cache thread, creation quiet: where no creation began since, holds
+     /// [`Caches::creations`] exclusive while it reads the open part's size, and its data where the
+-    /// part is full ([`PART_BYTES`]), where it at least doubled since the last write or where a
++    /// part is full ([`PART_BYTES`]), where it grew by a quarter, on an idle checkpoint or where a
+     /// late write is due ([`Caches::late_in`]), and makes a new open part of a full one's place;
+     /// then lets creations go on, writes the part, removes the files of those past the bounds, and
+     /// destroys each cache let go that no creation holds. Where a creation began since creation was
+@@ -2776,7 +2789,9 @@ impl Caches {
+     unsafe fn look_alone(&self, device: &ash::Device, counters: &Counters) -> Looked {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.alone_hold.pass();
+-        let late = self.late_in(host_time()) == Some(Duration::ZERO);
++        let now = host_time();
++        let late = self.late_in(now) == Some(Duration::ZERO);
++        let idle = self.idle_pending.swap(false, Relaxed) && self.quiet_in(LATE_NANOS, now).is_zero();
+         if late {
+             // Whatever the look finds, so the cache thread wakes for it once.
+             self.unwritten.store(0, Relaxed);
+@@ -2794,7 +2809,8 @@ impl Caches {
+             size > pipelines.empty && size >= part_bytes || pipelines.keys.len() >= PART_KEYS;
+         // SAFETY: no data.
+         let fresh = full.then(|| unsafe { make_cache(device, &[]) }).flatten();
+-        let grown = size > written && (late || size >= written.saturating_mul(2));
++        let grown = size > written
++            && (late || fresh.is_none() && self.should_write(&mut pipelines, size, written, idle));
+         if fresh.is_none() && !grown {
+             return Looked::default();
+         }
+@@ -2829,6 +2845,25 @@ impl Caches {
+         }
+     }
+ 
++    /// Called under the exclusive creations guard on the cache thread.
++    fn should_write(&self, pipelines: &mut Pipelines, size: u64, written: u64, idle: bool) -> bool {
++        if size <= written {
++            return false;
++        }
++        if size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS) {
++            return true;
++        }
++        if pipelines.idle_used || size - written < written / 8 {
++            return false;
++        }
++        if !idle {
++            self.idle_pending.store(true, Relaxed);
++            return false;
++        }
++        pipelines.idle_used = true;
++        true
++    }
++
+     /// Destroys each replaced cache that no creation holds.
+     ///
+     /// # Safety
+@@ -3107,3 +3142,27 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
+         unsafe { device.destroy_pipeline_cache(cache.0, None) };
+     }
+ }
++
++#[test]
++fn one_idle_checkpoint_keeps_subthreshold_growth() {
++    let c = Caches::new(None, 1000, &Counters::new());
++    let mut pipelines = lock(&c.pipelines);
++    assert!(!c.should_write(&mut pipelines, 800, 800, false));
++    assert!(!c.should_write(&mut pipelines, 899, 800, false));
++    assert_eq!(c.look_in(0), None);
++    assert!(!c.should_write(&mut pipelines, 900, 800, false));
++    assert_eq!(c.look_in(0), Some(Duration::from_nanos(LATE_NANOS)));
++    c.created.store(LATE_NANOS, Relaxed);
++    c.grown.store(true, SeqCst);
++    assert_eq!(
++        c.look_in(LATE_NANOS),
++        Some(Duration::from_nanos(QUIET_NANOS))
++    );
++    c.grown.store(false, SeqCst);
++    assert_eq!(c.look_in(LATE_NANOS * 2), Some(Duration::ZERO));
++    c.idle_pending.store(false, Relaxed);
++    assert!(c.should_write(&mut pipelines, 999, 800, true));
++    assert!(!c.should_write(&mut pipelines, 1150, 999, false));
++    assert_eq!(c.look_in(LATE_NANOS * 2), None);
++    assert!(c.should_write(&mut pipelines, 1250, 1000, false));
++}

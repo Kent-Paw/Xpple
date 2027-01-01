@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Its-Nevmo <48303251+Its-Nevmo@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 10:15:29 +0000
+Subject: [PATCH] On a device without rasterization order (Adreno 750), a
+ framebuffer-fetch draw is split one triangle at a time so the in-pass barrier
+ orders its reads (#85), and the rendering is ended and begun again before
+ every such draw, storing and loading every attachment over the whole render
+ area. Core Animation's material and blur layers draw such draws one after
+ another, so a frame of 8 to 10 of them spent 2 to 5.5 ms in restarts alone on
+ the Adreno 750.
+
+The restart is now left out where the draw before, in the same rendering instance, was itself
+a split fetch draw: the in-pass barrier, which orders each split triangle's reads after the one
+before it, orders the next split draw's first triangle the same way. A restart after any other
+draw stays, so the black edges #85 fixed do not return, and the first split of a rendering
+instance still orders its load (as this runtime now requires).
+
+Metrics::fetch_restarts_skipped counts the restarts so left out.
+
+Measured on a Galaxy S24 Ultra (Adreno 750), on the earlier runtime with one more skip (before
+a rendering instance's first draw): 40 to 50% fewer restarts and about half the GPU time in
+backboardd during app launches and Control Center, with no rendering differences seen in
+Safari, widgets, Control Center or the Home Screen. Dropping the restart after ordinary draws
+as well, or the triangle split itself, broke widget corners and button colours there, so both
+stay. This port onto metal2vulkan 88dec0fc4 is not yet measured on its own.
+
+Upstream-Status: Pending
+Signed-off-by: Its-Nevmo <48303251+Its-Nevmo@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   |  3 ++
+ .../src/render_encoder.rs                     | 43 ++++++++++++++++---
+ .../src/render_encoder/pass_cut.rs            |  2 +
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 34 +++++++++++++++
+ 4 files changed, 77 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index d676241b555c3614b8f41bbdedc3d1ee7bb1dc57..aa218f41a5497e00636969f40663281c41862950 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -3786,6 +3786,9 @@ counted! {
+     /// ahead of a heap texture's first use over bytes an earlier command read or wrote, and an
+     /// execution's count kernel. No Metal counterpart: a Metal render encoder is one pass.
+     rendering_interrupts: u64 = RenderingInterrupts,
++    /// Restarts skipped between consecutive split framebuffer-fetch draws in the same
++    /// rendering instance. The in-pass barrier orders the next triangle instead.
++    fetch_restarts_skipped: u64 = FetchRestartsSkipped,
+     /// Render passes whose first draw has them wait for the passes before them with every stage, not
+     /// with the fragment and attachment stages alone, as its state's vertex, object or mesh function
+     /// uses a texture slot. Counted as the pass's first barrier is recorded, whether or not anything
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index c7c1aaa6373f4847ff2b0edf309d9930391926ce..065daeac7d91c2f10f4b6dd31358e653a659666e 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1729,6 +1729,14 @@ pub struct RenderCommandEncoder {
+     /// Such a read is among those `read_alone` holds: the draw that writes one of its colours ends
+     /// the rendering for the barrier, as no region of its own orders the read.
+     beyond_owed: bool,
++    /// The last draw recorded in the current rendering instance was a triangle of a
++    /// framebuffer-fetch draw split one triangle at a time (`separate_fetch_triangles`), with no
++    /// other draw since: the next such draw orders its reads after it by the in-pass barrier, as
++    /// each of its own triangles does, and needs no restart ([`Self::order_fetch_split`]).
++    fetch_split_tail: bool,
++    /// A draw was recorded in the current rendering instance: since the pass began, or since the
++    /// last interrupt began it again.
++    drew_here: bool,
+     /// The pass's set 3, the input attachments, written at its first draw that reads in place.
+     inputs: Option<vk::DescriptorSet>,
+     /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
+@@ -1971,6 +1979,8 @@ impl CommandBuffer {
+             notes_writes: keeps_unordered,
+             unordered: state.unordered,
+             read_alone: state.read_alone,
++            fetch_split_tail: false,
++            drew_here: false,
+             sampled_alone: 0,
+             read_beyond: 0,
+             beyond_owed: false,
+@@ -5126,12 +5136,27 @@ impl RenderCommandEncoder {
+ 
+     /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
+     /// mark pending writes stale in case a fetched attachment uses a shadow.
+-    fn order_fetch_split(&mut self) -> Result<(), Error> {
++    ///
++    /// No restart where the draw before this one, in this rendering instance, was itself a
++    /// split framebuffer-fetch draw (`tail`): the in-pass barrier, which orders each split
++    /// triangle's reads after the one before it, orders this draw's first triangle the same way.
++    /// Each restart stores and loads every attachment over the whole render area, a tiler's
++    /// costliest step, and Core Animation's material and blur layers draw one such draw after
++    /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
++    /// split of a rendering instance still orders the load.
++    fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
+         // The first split must order the load even before the first draw has begun rendering.
+         self.rendering();
+         if self.drew {
+             self.shadowed.iter_mut().for_each(Shadowed::barrier);
+         }
++        if tail && self.drew_here {
++            self.pixel_owed = true;
++            if let Some(building) = self.building.as_mut() {
++                building.count(Metric::FetchRestartsSkipped);
++            }
++            return Ok(());
++        }
+         self.ordered()
+     }
+ 
+@@ -6528,6 +6553,9 @@ impl RenderCommandEncoder {
+         instances: Option<[u32; 2]>,
+     ) -> Result<(), Error> {
+         self.unsettle(Unsettles::Draw);
++        // Whether the draw before this one was a split framebuffer-fetch draw; any draw
++        // ends that, and a split one sets it again once its triangles are recorded.
++        let fetch_split_tail = std::mem::take(&mut self.fetch_split_tail);
+         let Some(state) = &self.pipeline else {
+             return Err(Error::Refused(Refusal::NoPipeline));
+         };
+@@ -6643,7 +6671,7 @@ impl RenderCommandEncoder {
+                     && vertex_count.is_multiple_of(3)
+                     && vertex_start.checked_add(vertex_count).is_some() =>
+                 {
+-                    self.order_fetch_split()?;
++                    self.order_fetch_split(fetch_split_tail)?;
+                     for offset in (0..vertex_count).step_by(3) {
+                         self.draw::<true>(
+                             (topology, restart),
+@@ -6654,6 +6682,7 @@ impl RenderCommandEncoder {
+                             instances,
+                         )?;
+                     }
++                    self.fetch_split_tail = true;
+                     return Ok(());
+                 }
+                 Call::Indexed {
+@@ -6665,7 +6694,7 @@ impl RenderCommandEncoder {
+                         IndexType::UInt16 => 2,
+                         IndexType::UInt32 => 4,
+                     };
+-                    self.order_fetch_split()?;
++                    self.order_fetch_split(fetch_split_tail)?;
+                     for offset in (0..index_count).step_by(3) {
+                         let indices = IndexBuffer {
+                             offset: indices.offset + u64::from(offset) * size,
+@@ -6681,6 +6710,7 @@ impl RenderCommandEncoder {
+                             instances,
+                         )?;
+                     }
++                    self.fetch_split_tail = true;
+                     return Ok(());
+                 }
+                 _ => {}
+@@ -7222,7 +7252,7 @@ impl RenderCommandEncoder {
+             self.push_filled = false;
+         }
+         self.wrote |= writes_memory;
+-        (self.drew, self.pass_drew) = (true, true);
++        (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
+         if !matches!(self.drawn, Drawn::More) {
+             self.drawn = match (call, self.drawn) {
+                 (
+@@ -8094,6 +8124,8 @@ impl RenderCommandEncoder {
+             drawn_since: _,
+             cleared: _,
+             in_place_first_pending: _,
++            drew_here: _,
++            fetch_split_tail: _,
+             keeps_unordered: _,
+             notes_writes: _,
+             unordered: _,
+@@ -8212,7 +8244,7 @@ impl RenderCommandEncoder {
+         call: Call<'_>,
+         [instance_count, base_instance]: [u32; 2],
+     ) -> Result<bool, Error> {
+-        if recording(&mut self.building).graphics_arrays_stale(&self.core) {
++        if self.fetch_split_tail || recording(&mut self.building).graphics_arrays_stale(&self.core) {
+             return Ok(false);
+         }
+         if self.settled != Settled::Yes && !self.settled_first() {
+@@ -10515,6 +10547,7 @@ impl RenderCommandEncoder {
+             (self.cleared, self.unordered) = (0, 0);
+             (self.follows, self.read_before) = (false, false);
+             self.in_place_first_pending = true;
++            (self.drew_here, self.fetch_split_tail) = (false, false);
+             self.drawn_since.clear();
+         }
+         split.and(recorded)
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs b/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
+index 1e59976461abd3a42b30afe240b2aa04f31ba7aa..460f20d9adcbbc6de6d77c37882512630f920309 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
+@@ -236,6 +236,8 @@ impl RenderCommandEncoder {
+             drawn_since: _,
+             cleared: _,
+             in_place_first_pending: _,
++            drew_here: _,
++            fetch_split_tail: _,
+             unordered: _,
+             read_alone: _,
+             sampled_alone: _,
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 5d24791adaee27212f0d59fa3134d2301332bc0d..8c19d3b3dd3493947aad3525804192d11a798245 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -428,6 +428,40 @@ pub(crate) mod on_device {
+                 "{name}"
+             );
+ 
++            // A second split draw in the same rendering still orders every triangle,
++            // but no longer needs to store and reload the attachment between draws.
++            let counters = device.counters();
++            let before = counters.metrics().fetch_restarts_skipped;
++            let (drew, pair) = pass_with_triangles(
++                (name, &device, &queue),
++                &state,
++                (&color, [0, 0]),
++                clear,
++                2,
++                (2, 1, None),
++            );
++            drew.expect("two split draws");
++            assert_eq!(pair.in_place_reads, 4, "{name}: four triangles");
++            assert_eq!(pair.copies, 0, "{name}: no shadow copies");
++            assert_eq!(
++                pair.interrupts, counted.interrupts,
++                "{name}: no new restart"
++            );
++            assert_eq!(
++                counters.metrics().fetch_restarts_skipped - before,
++                1,
++                "{name}: only the second draw can skip its restart"
++            );
++            let texel: Vec<u8> = [40u32, 80, 120, 241]
++                .into_iter()
++                .flat_map(u32::to_le_bytes)
++                .collect();
++            assert_eq!(
++                read(&color, 16),
++                texel.repeat((SIDE * SIDE) as usize),
++                "{name}: both draws see every earlier write"
++            );
++
+             let mut buffers = Buffers::new(&device);
+             let visibility = buffers.of(&device, &[0; 8]);
+             let (drew, counted) = pass_with_triangles(

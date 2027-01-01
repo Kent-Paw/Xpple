@@ -1326,6 +1326,85 @@ static void test_fsopt_return_realdev_and_data_flags(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
+// More than 64 KiB of diagnostics (or an overlong single line) before capacity/volume/error
+// must not hide the trailing volume record or misclassify ENOSPC errors.
+static void test_unpack_long_output(const std::string& top) {
+  const char* sh = access("/system/bin/sh", X_OK) == 0 ? "/system/bin/sh" : "/bin/sh";
+  const char* mk = access("/system/bin/mkdir", X_OK) == 0 ? "/system/bin/mkdir" : "/bin/mkdir";
+  std::string root = top + "/root";
+  mkdir((root + "/Users").c_str(), 0755);
+  mkdir((root + "/Users/u").c_str(), 0755);
+  put_file(root + "/Users/u/LongOk.dmg", 4096);
+  put_file(root + "/Users/u/LongErr.dmg", 4096);
+  put_file(root + "/Users/u/OverLine.dmg", 4096);
+  std::string prog = top + "/fwprep-long";
+  FILE* f = fopen(prog.c_str(), "w");
+  if (!f) fatal("%s: %s", prog.c_str(), strerror(errno));
+  fprintf(f,
+          "#!%s\n"
+          "case \"$2\" in\n"
+          "  *LongOk.dmg)\n"
+          "    i=0\n"
+          "    while [ $i -lt 1200 ]; do\n"
+          "      echo 'progress 0000000000000000000000000000000000000000000000000000000000000000'\n"
+          "      i=$((i+1))\n"
+          "    done\n"
+          "    %s -p \"$3/App.app\" || exit 1\n"
+          "    echo 'capacity 4096 2048'\n"
+          "    echo 'volume LongOut'\n"
+          "    exit 0\n"
+          "    ;;\n"
+          "  *LongErr.dmg)\n"
+          "    i=0\n"
+          "    while [ $i -lt 1200 ]; do\n"
+          "      echo 'warning 0000000000000000000000000000000000000000000000000000000000000000'\n"
+          "      i=$((i+1))\n"
+          "    done\n"
+          "    echo 'error not enough space to open the disk image'\n"
+          "    echo\n"
+          "    exit 1\n"
+          "    ;;\n"
+          "  *OverLine.dmg)\n"
+          "    i=0\n"
+          "    line='volume '\n"
+          "    while [ $i -lt 100 ]; do\n"
+          "      line=\"${line}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n"
+          "      i=$((i+1))\n"
+          "    done\n"
+          "    printf '%%s\\n' \"$line\"\n"
+          "    %s -p \"$3/App.app\" || exit 1\n"
+          "    echo 'capacity 4096 1024'\n"
+          "    echo 'volume OverLine'\n"
+          "    exit 0\n"
+          "    ;;\n"
+          "esac\n"
+          "exit 1\n",
+          sh, mk, mk);
+  fclose(f);
+  chmod(prog.c_str(), 0755);
+  diskimage::g_fwprep = prog.c_str();
+
+  char on[path::kMax] = {}, msg[1024] = {};
+  int e = diskimage::attach("/Users/u/LongOk.dmg", nullptr, true, on, sizeof on, msg, sizeof msg);
+  check(e == 0 && strcmp(on, "/Volumes/LongOut") == 0,
+        "attach succeeds after >64 KiB of leading fwprep output");
+  if (e == 0) check(diskimage::detach("/Volumes/LongOut", true) == 0, "LongOut ejects");
+
+  msg[0] = 0;
+  e = diskimage::attach("/Users/u/LongErr.dmg", nullptr, true, on, sizeof on, msg, sizeof msg);
+  check(e == darwin::ENOSPC_ && strcmp(msg, "not enough space to open the disk image") == 0,
+        "attach keeps trailing error and ENOSPC after >64 KiB of leading output");
+
+  on[0] = 0;
+  msg[0] = 0;
+  e = diskimage::attach("/Users/u/OverLine.dmg", nullptr, true, on, sizeof on, msg, sizeof msg);
+  check(e == 0 && strcmp(on, "/Volumes/OverLine") == 0,
+        "attach ignores an overlong truncated line and mounts the following volume record");
+  if (e == 0) check(diskimage::detach("/Volumes/OverLine", true) == 0, "OverLine ejects");
+
+  diskimage::g_fwprep = nullptr;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1354,6 +1433,7 @@ int main() {
   test_pinned_open(top);
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
+  test_unpack_long_output(top);
   test_quarantine_container(top);
   test_fsopt_return_realdev_and_data_flags(top);
   std::string rm = std::string("rm -rf '") + top + "'";

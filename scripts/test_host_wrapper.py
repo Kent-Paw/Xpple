@@ -33,14 +33,17 @@ EXPECTED_HOST_ORDER = [
     "netiftest",
     "bsdifmibtest",
     "stattest",
+    "specialporttest",
     "bsdproctest",
     "procstatparsetest",
+    "backlighttest",
     "xattrtest",
     "pkgspawntest",
     "bundletest",
     "bluetoothtest",
     "bluetoothaudiotest",
     "audiolinktest",
+    "panelresendtest",
     "torchtest",
     "wifitest",
     "wifibandtest",
@@ -55,6 +58,7 @@ EXPECTED_HOST_ORDER = [
     "memobjsparsetest",
     "memobjsnapshotpintest",
     "memobjsharedsnapshottest",
+    "protectedreadtest",
     "identitytest",
     "deviceidtest",
     "iokittest",
@@ -64,9 +68,13 @@ EXPECTED_HOST_ORDER = [
     "personatest",
     "semtest",
     "mutexslottest",
+    "chroottest",
+    "sysvmsgtest",
     "sysvsemtest",
     "sysvshmtest",
     "codesigntest",
+    "adhocsigntest",
+    "installchoicetest",
     "vmforktest",
     "forklocktest",
     "knownfiletest",
@@ -91,6 +99,8 @@ EXPECTED_HOST_ORDER = [
     "memwarmtest",
     "readaheadtest",
     "cputopotest",
+    "startordertest",
+    "startorderexectest",
     "iosurfacetest",
     "surfaceexittest",
     "avcseektest",
@@ -124,14 +134,18 @@ EXPECTED_HOST_ORDER = [
     "inocachetest",
     "procpathtest",
     "fchmodexttest",
+    "clonecuttest",
     "semopentest",
     "freadlinktest",
+    "fsynctest",
+    "mknodtest",
     "displayrefreshtest",
     "displaygatetest",
     "displayeventstest",
     "displaygeometrytest",
     "displayreleasetest",
     "displayrelaytest",
+    "statusmemtest",
     "keygrabtest",
     "scalertransfertest",
     "clipboardrestoretest",
@@ -140,6 +154,7 @@ EXPECTED_HOST_ORDER = [
     "diskimagetest",
     "dirstatstest",
     "methodreplytest",
+    "mmapfixedtest",
     "mmaptailtest",
     "workermasktest",
     "workqueue_pending",
@@ -152,6 +167,10 @@ EXPECTED_HOST_ORDER = [
     "qosnicetest",
     "pthreadcanceltest",
     "stacklayouttest",
+    "writenofollowtest",
+    "disknodeopentest",
+    "openbyidtest",
+    "taskporttest",
     "workqtest",
     "locktest",
 ]
@@ -244,7 +263,7 @@ class HostWrapperTest(unittest.TestCase):
         root, log_path = self.make_workspace()
         home = root / "home"
         sdk = root / "Android SDK"
-        pinned = Path("ndk/29.0.14206865")
+        pinned = Path("ndk/30.0.16248370")
         default = home / "dev/env/android-sdk" / pinned
         override = root / "custom NDK"
         bin_dir = Path("toolchains/llvm/prebuilt/test/bin")
@@ -286,6 +305,7 @@ class HostWrapperTest(unittest.TestCase):
         required = script.split('PREBUILT_TESTS="', 1)[1].split('"', 1)[0].split()
         missing = set(EXPECTED_HOST_ORDER) - set(required)
         self.assertIn("tsdtest", missing)
+        self.assertIn("mknodtest", missing)
         for name in missing:
             (root / "build" / "host" / name).unlink()
         # The workqtest fallback links objects from the caller's temporary directory.
